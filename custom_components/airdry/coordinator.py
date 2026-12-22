@@ -80,6 +80,7 @@ from .const import (
     ZONE_TYPE_OUTDOOR_COVERED,
 )
 from .physics import (
+    TOTAL_EFFECTIVE_UNITS,
     HourlyForecastPoint,
     IndoorConditions,
     OutdoorConditions,
@@ -92,6 +93,7 @@ from .physics import (
     compute_psychrometrics,
     estimate_indoor_hours,
     load_factor_for,
+    remaining_effective_units,
     simulate_outdoor_drying,
 )
 from .storage import AirDryStore
@@ -489,7 +491,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
             session = self.store.sessions.get(spec.zone_id)
             sim_normal = simulate_outdoor_drying(
-                remaining_normal_pct=100.0,
+                remaining_units_normal=TOTAL_EFFECTIVE_UNITS,
                 current=zone_out,
                 forecast=forecast,
                 zone=spec,
@@ -516,11 +518,11 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                         )
                         store_dirty = True
                 session.last_tick_at = now
-                rem_normal = max(0.0, 100.0 - session.progress_pct) * load_factor_for(
+                rem_units = remaining_effective_units(session.progress_pct) * load_factor_for(
                     session.load_type
                 )
                 sim_active = simulate_outdoor_drying(
-                    remaining_normal_pct=rem_normal,
+                    remaining_units_normal=rem_units,
                     current=zone_out,
                     forecast=forecast,
                     zone=spec,
@@ -760,7 +762,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             )
             room_psy = compute_psychrometrics(temp_val, rh_val)
             rate = compute_indoor_rate(indoor_cond, spec.calibration_factor)
-            est_normal = estimate_indoor_hours(100.0, rate)
+            est_normal = estimate_indoor_hours(TOTAL_EFFECTIVE_UNITS, rate)
 
             load_type = self.store.load_types.get(spec.zone_id, default_load)
             if load_type not in LOAD_TYPES:
@@ -785,8 +787,10 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                         store_dirty = True
                 session.last_tick_at = now
                 progress_pct = session.progress_pct
-                rem_normal = max(0.0, 100.0 - progress_pct) * load_factor_for(session.load_type)
-                time_remaining = estimate_indoor_hours(rem_normal, rate)
+                rem_units = remaining_effective_units(progress_pct) * load_factor_for(
+                    session.load_type
+                )
+                time_remaining = estimate_indoor_hours(rem_units, rate)
                 estimated_ready = (
                     now + timedelta(hours=time_remaining) if progress_pct < 100.0 else now
                 )
@@ -1126,6 +1130,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             "temperature_c": round(zone.psychrometrics.temp_c, 1),
             "humidity_pct": round(zone.psychrometrics.rh_pct, 1),
             "vpd_kpa": round(zone.psychrometrics.vpd_kpa, 2),
+            "wet_bulb_c": round(zone.psychrometrics.wet_bulb_c, 1),
+            "wet_bulb_depression_c": round(zone.psychrometrics.wet_bulb_depression_c, 1),
             "absolute_humidity_gm3": round(zone.psychrometrics.absolute_humidity_gm3, 1),
             "outdoor_ah_gm3": round(zone.outdoor_ah_gm3, 1),
             "delta_ah_gm3": round(zone.delta_ah_gm3, 1),

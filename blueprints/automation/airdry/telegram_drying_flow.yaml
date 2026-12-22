@@ -89,7 +89,7 @@ actions:
       - conditions:
           - condition: trigger
             id: cmd
-          - "{{ trigger.platform == 'event' and (trigger.event.data.command | default('', true) | lower | regex_replace('@.*$', '')) == (cmd_expected | lower) }}"
+          - "{{ trigger.platform == 'event' and (trigger.event.data.command | default('', true) | lower | regex_replace('@.*$', '')) in [cmd_expected | lower, '/tender', '/secado', '/ropa', '/airdry'] }}"
         sequence:
           - variables:
               chat_id: "{{ trigger.event.data.chat_id | default(default_chat_id, true) | int }}"
@@ -121,7 +121,7 @@ actions:
                   message: >-
                     🧺 AirDry — {{ az.name }} ({{ az.load_type }})
                     Progress: {{ az.progress_pct }}% · Remaining: ~{{ az.time_remaining_hours }}h
-                    Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · VPD: {{ az.vpd_kpa }} kPa
+                    Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · WBD: {{ az.wet_bulb_depression_c }} °C · ΔAH: {{ az.delta_ah_gm3 }} g/m³
                     Advice: {{ az.primary_advice | replace('_', ' ') }}
                     Updated: {{ now().strftime('%H:%M:%S') }}
                   inline_keyboard: "{{ kb }}"
@@ -332,6 +332,28 @@ actions:
                     - "/airdry_move_{{ other_key }}_{{ az.zone_id }}"
                 - - - "✅ Mark dry"
                     - "/airdry_done_{{ az.zone_id }}"
+
+      - conditions:
+          - condition: trigger
+            id: callback
+          - "{{ trigger.platform == 'event' and trigger.event.data.data == '/airdry_cancel' }}"
+        sequence:
+          - variables:
+              cb_id: "{{ trigger.event.data.id }}"
+              msg_id: "{{ trigger.event.data.message.message_id }}"
+              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
+          - action: telegram_bot.answer_callback_query
+            data:
+              callback_query_id: "{{ cb_id }}"
+              message: "Cancelled"
+          - action: telegram_bot.edit_message
+            continue_on_error: true
+            data:
+              chat_id: "{{ chat_id }}"
+              message_id: "{{ msg_id }}"
+              parse_mode: plain_text
+              message: "🧺 Sin seguimiento de secado."
+              inline_keyboard: []
 
       - conditions:
           - condition: trigger

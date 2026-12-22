@@ -242,6 +242,8 @@ class AirDryZonePrimaryAdviceSensor(AirDryZoneEntity, SensorEntity):
                 rec.as_dict() for rec in zone.advice.recommended_actions
             ],
             "vpd_kpa": round(zone.psychrometrics.vpd_kpa, 2),
+            "wet_bulb_c": round(zone.psychrometrics.wet_bulb_c, 1),
+            "wet_bulb_depression_c": round(zone.psychrometrics.wet_bulb_depression_c, 1),
             "absolute_humidity_gm3": round(zone.psychrometrics.absolute_humidity_gm3, 1),
             "outdoor_ah_gm3": round(zone.outdoor_ah_gm3, 1),
             "delta_ah_gm3": round(zone.delta_ah_gm3, 1),

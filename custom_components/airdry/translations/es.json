@@ -179,6 +179,7 @@
           "turn_on_fan": "Pon un ventilador para mover el aire",
           "raise_heating": "Sube la temperatura del radiador",
           "heating_off_schedule": "Calefacción central fuera de horario",
+          "heating_needs_ventilation": "Calefacción atrapa humedad — ventila brevemente o deshumidifica",
           "mold_risk_high": "Humedad alta / riesgo de moho",
           "faster_outdoors": "Secado más rápido disponible fuera",
           "bring_inside_rain_now": "Mete la ropa (lloviendo ahora)",

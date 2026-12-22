@@ -179,6 +179,7 @@
           "turn_on_fan": "Turn on fan for airflow",
           "raise_heating": "Raise radiator temperature",
           "heating_off_schedule": "Central heating is off schedule",
+          "heating_needs_ventilation": "Heating traps moisture — ventilate briefly or dehumidify",
           "mold_risk_high": "High humidity / mold risk",
           "faster_outdoors": "Faster drying available outdoors",
           "bring_inside_rain_now": "Bring clothes inside (raining now)",

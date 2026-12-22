@@ -11,7 +11,7 @@ const, physics, _ = load_airdry_modules()
 
 
 class TestPsychrometrics(unittest.TestCase):
-    """Validate Magnus-Tetens calculations on real-world conditions."""
+    """Validate Magnus-Tetens and Stull wet-bulb calculations."""
 
     def test_madrid_winter_morning(self) -> None:
         ext = physics.compute_psychrometrics(10.7, 60.0)
@@ -22,14 +22,51 @@ class TestPsychrometrics(unittest.TestCase):
         self.assertAlmostEqual(indoor.vpd_kpa, 1.02, places=1)
         self.assertAlmostEqual(indoor.absolute_humidity_gm3, 10.4, places=0)
         self.assertGreater(indoor.absolute_humidity_gm3, ext.absolute_humidity_gm3)
+        self.assertAlmostEqual(ext.wet_bulb_depression_c, 4.05, delta=0.3)
+        self.assertAlmostEqual(indoor.wet_bulb_depression_c, 5.31, delta=0.3)
 
-    def test_humidity_is_clamped(self) -> None:
+    def test_summer_hot_dry_wet_bulb_stull(self) -> None:
+        summer = physics.compute_psychrometrics(34.0, 25.0)
+        # Dry air at 34 °C / 25% RH has wet-bulb ~19.5 °C (WBD ~14.5 °C)
+        self.assertAlmostEqual(summer.wet_bulb_c, 19.5, delta=0.8)
+        self.assertAlmostEqual(summer.wet_bulb_depression_c, 14.5, delta=0.8)
+
+    def test_humidity_is_clamped_and_saturated_wbd_zero(self) -> None:
         low = physics.compute_psychrometrics(20.0, 0.0)
         high = physics.compute_psychrometrics(20.0, 140.0)
         self.assertEqual(low.rh_pct, 1.0)
         self.assertEqual(high.rh_pct, 100.0)
         self.assertEqual(high.vpd_kpa, 0.0)
         self.assertAlmostEqual(high.dew_point_c, 20.0, places=1)
+        self.assertAlmostEqual(high.wet_bulb_depression_c, 0.0, delta=0.2)
+
+
+class TestTwoPhaseCurve(unittest.TestCase):
+    """Validate exact consistency between progress and remaining effective units."""
+
+    def test_round_trip_and_falling_rate_slowdown(self) -> None:
+        for pct in (0.0, 25.0, 70.0, 82.0, 95.0, 100.0):
+            rem = physics.remaining_effective_units(pct)
+            self.assertAlmostEqual(physics.progress_from_remaining_units(rem), pct, places=6)
+
+        first_70_per_pct = (
+            physics.TOTAL_EFFECTIVE_UNITS - physics.remaining_effective_units(70.0)
+        ) / 70.0
+        last_30_per_pct = physics.remaining_effective_units(70.0) / 30.0
+        self.assertAlmostEqual(last_30_per_pct / first_70_per_pct, 1.615, delta=0.02)
+
+    def test_advancing_one_hour_reduces_remaining_hours_by_one(self) -> None:
+        cond = physics.IndoorConditions(temp_c=20.0, rh_pct=55.0, outdoor_ah_gm3=6.0)
+        rate = physics.compute_indoor_rate(cond)
+        h_start = physics.estimate_indoor_hours(physics.TOTAL_EFFECTIVE_UNITS, rate)
+        p_after = physics.advance_progress(0.0, rate, const.LOAD_NORMAL, 60.0)
+        h_after = physics.estimate_indoor_hours(physics.remaining_effective_units(p_after), rate)
+        self.assertAlmostEqual(h_start - h_after, 1.0, places=6)
+
+    def test_last_phase_advances_fewer_pct_points_than_first(self) -> None:
+        gain_early = physics.advance_progress(20.0, 15.0, const.LOAD_NORMAL, 30.0) - 20.0
+        gain_late = physics.advance_progress(85.0, 15.0, const.LOAD_NORMAL, 30.0) - 85.0
+        self.assertLess(gain_late, gain_early)
 
 
 class TestIndoorRate(unittest.TestCase):
@@ -44,15 +81,21 @@ class TestIndoorRate(unittest.TestCase):
         )
         self.assertGreater(physics.compute_indoor_rate(opened), physics.compute_indoor_rate(closed))
 
-    def test_ac_dry_and_dehumidifier_accelerate(self) -> None:
+    def test_equipment_hierarchy_and_fan_boost(self) -> None:
         base = physics.IndoorConditions(temp_c=20.0, rh_pct=65.0, outdoor_ah_gm3=8.0)
+        fan = physics.IndoorConditions(
+            temp_c=20.0, rh_pct=65.0, outdoor_ah_gm3=8.0, fan_active=True
+        )
         ac_dry = physics.IndoorConditions(
             temp_c=20.0, rh_pct=65.0, outdoor_ah_gm3=8.0, ac_mode="dry"
         )
         dehum = physics.IndoorConditions(
             temp_c=20.0, rh_pct=65.0, outdoor_ah_gm3=8.0, dehumidifier_active=True
         )
-        self.assertGreater(physics.compute_indoor_rate(ac_dry), physics.compute_indoor_rate(base))
+        r_base = physics.compute_indoor_rate(base)
+        r_fan = physics.compute_indoor_rate(fan)
+        self.assertAlmostEqual(r_fan / r_base, 1.55, places=2)
+        self.assertGreater(physics.compute_indoor_rate(ac_dry), r_fan)
         self.assertGreater(physics.compute_indoor_rate(dehum), physics.compute_indoor_rate(ac_dry))
 
     def test_calibration_factor_scales_rate_and_clamps(self) -> None:
@@ -86,6 +129,13 @@ class TestOutdoorSimulation(unittest.TestCase):
         )
         self.assertEqual(r_open, 0.0)
         self.assertGreater(r_cov, 0.0)
+
+    def test_wind_curve_is_sublinear(self) -> None:
+        r0 = physics.compute_outdoor_rate(18.0, 50.0, 0.0, 0.0, False)
+        r8 = physics.compute_outdoor_rate(18.0, 50.0, 8.0, 0.0, False)
+        r18 = physics.compute_outdoor_rate(18.0, 50.0, 18.0, 0.0, False)
+        r26 = physics.compute_outdoor_rate(18.0, 50.0, 26.0, 0.0, False)
+        self.assertGreater(r8 - r0, r26 - r18)
 
     def test_wind_and_sun_exposure_affect_rate(self) -> None:
         exposed_sun = physics.compute_outdoor_rate(
@@ -128,7 +178,12 @@ class TestOutdoorSimulation(unittest.TestCase):
         )
         zone = physics.ZoneSpec(zone_id="z1", name="Terrace", zone_type=const.ZONE_TYPE_OUTDOOR)
         sim = physics.simulate_outdoor_drying(
-            100.0, current, forecast, zone, rain_prob_threshold=60, now_dt=now
+            physics.TOTAL_EFFECTIVE_UNITS,
+            current,
+            forecast,
+            zone,
+            rain_prob_threshold=60,
+            now_dt=now,
         )
         self.assertTrue(sim.completed)
         self.assertEqual(sim.first_rain_in_hours, 2)
@@ -141,19 +196,21 @@ class TestOutdoorSimulation(unittest.TestCase):
             temp_c=20.0, rh_pct=45.0, wind_kmh=15.0, wind_gust_kmh=20.0, uv_index=4.0
         )
         zone = physics.ZoneSpec(zone_id="z1", name="Terrace", zone_type=const.ZONE_TYPE_OUTDOOR)
-        sim = physics.simulate_outdoor_drying(100.0, current, [], zone, now_dt=now)
+        sim = physics.simulate_outdoor_drying(
+            physics.TOTAL_EFFECTIVE_UNITS, current, [], zone, now_dt=now
+        )
         self.assertTrue(sim.completed)
         self.assertGreater(sim.hours, 0.5)
         self.assertLess(sim.hours, 12.0)
 
-    def test_advance_progress_and_rewet(self) -> None:
+    def test_advance_progress_heavy_and_rewet(self) -> None:
         p1 = physics.advance_progress(0.0, 20.0, const.LOAD_NORMAL, 30.0)
         self.assertAlmostEqual(p1, 10.0, places=3)
         p_heavy = physics.advance_progress(0.0, 20.0, const.LOAD_HEAVY, 30.0)
         self.assertLess(p_heavy, p1)
         p_wet = physics.advance_progress(10.0, 0.0, const.LOAD_NORMAL, 30.0, is_getting_wet=True)
         self.assertAlmostEqual(p_wet, 4.0, places=3)
-        p_cap = physics.advance_progress(99.0, 20.0, const.LOAD_LIGHT, 60.0)
+        p_cap = physics.advance_progress(99.0, 20.0, const.LOAD_LIGHT, 240.0)
         self.assertEqual(p_cap, 100.0)
 
 

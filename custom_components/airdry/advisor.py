@@ -23,6 +23,7 @@ from .const import (
     ADVICE_COVERED_RAIN_SLOW,
     ADVICE_FASTER_OUTDOORS,
     ADVICE_GOOD_CONDITIONS,
+    ADVICE_HEATING_NEEDS_VENTILATION,
     ADVICE_HEATING_OFF_SCHEDULE,
     ADVICE_MOLD_RISK_HIGH,
     ADVICE_OPEN_WINDOW,
@@ -182,8 +183,9 @@ def evaluate_indoor_advice(
             )
         )
 
-    # 3. Dehumidifier / AC / fan suggestions
-    if has_dehumidifier and not cond.dehumidifier_active and room_psy.rh_pct >= 58.0:
+    # 3. Equipment suggestions ordered by energy efficiency:
+    # dehumidifier > circulation fan > AC (dry only when T >= 21 °C)
+    if has_dehumidifier and not cond.dehumidifier_active and room_psy.rh_pct >= 55.0:
         items.append(
             AdviceItem(
                 ADVICE_TURN_ON_DEHUMIDIFIER,
@@ -199,8 +201,26 @@ def evaluate_indoor_advice(
                     reason_code=ADVICE_TURN_ON_DEHUMIDIFIER,
                 )
             )
-    elif has_ac and cond.ac_mode == "off":
-        if room_psy.rh_pct >= 62.0:
+
+    if has_fan and not cond.fan_active and room_psy.wet_bulb_depression_c < 8.5:
+        items.append(
+            AdviceItem(
+                ADVICE_TURN_ON_FAN,
+                SEVERITY_ACTION,
+                {"wbd": round(room_psy.wet_bulb_depression_c, 1)},
+            )
+        )
+        if fan_entity:
+            actions.append(
+                RecommendedAction(
+                    action_type=ACTION_FAN_ON,
+                    entity_id=fan_entity,
+                    reason_code=ADVICE_TURN_ON_FAN,
+                )
+            )
+
+    if has_ac and cond.ac_mode == "off":
+        if room_psy.temp_c >= 21.0 and room_psy.rh_pct >= 60.0:
             items.append(
                 AdviceItem(
                     ADVICE_TURN_ON_AC_DRY,
@@ -216,7 +236,7 @@ def evaluate_indoor_advice(
                         reason_code=ADVICE_TURN_ON_AC_DRY,
                     )
                 )
-        elif room_psy.temp_c < 19.0 and not (has_heating_schedule and cond.heating_schedule_on):
+        elif room_psy.temp_c < 20.0 and not (has_heating_schedule and cond.heating_schedule_on):
             items.append(
                 AdviceItem(
                     ADVICE_TURN_ON_AC_HEAT,
@@ -233,37 +253,47 @@ def evaluate_indoor_advice(
                         target_temp=DEFAULT_TARGET_AC_HEAT_TEMP,
                     )
                 )
-    elif has_manual_boost and not cond.manual_boost_active and (
-        room_psy.rh_pct >= 62.0 or room_psy.vpd_kpa < 1.1
-    ):
-        code = ADVICE_TURN_ON_AC_DRY if room_psy.rh_pct >= 62.0 else ADVICE_TURN_ON_FAN
-        items.append(AdviceItem(code, SEVERITY_ACTION, {"vpd": round(room_psy.vpd_kpa, 2)}))
-        if manual_boost_entity:
+    elif has_manual_boost and not cond.manual_boost_active:
+        boost_code: str | None = None
+        if room_psy.temp_c >= 21.0 and room_psy.rh_pct >= 60.0:
+            boost_code = ADVICE_TURN_ON_AC_DRY
+        elif room_psy.temp_c < 19.0 and not (has_heating_schedule and cond.heating_schedule_on):
+            boost_code = ADVICE_TURN_ON_AC_HEAT
+        elif room_psy.wet_bulb_depression_c < 7.5:
+            boost_code = ADVICE_TURN_ON_FAN
+
+        if boost_code is not None:
+            items.append(
+                AdviceItem(
+                    boost_code,
+                    SEVERITY_ACTION,
+                    {"wbd": round(room_psy.wet_bulb_depression_c, 1)},
+                )
+            )
             actions.append(
                 RecommendedAction(
                     action_type=ACTION_MANUAL_BOOST_ON,
                     entity_id=manual_boost_entity,
-                    reason_code=code,
-                )
-            )
-    elif has_fan and not cond.fan_active and room_psy.vpd_kpa < 1.2:
-        items.append(AdviceItem(ADVICE_TURN_ON_FAN, SEVERITY_ACTION))
-        if fan_entity:
-            actions.append(
-                RecommendedAction(
-                    action_type=ACTION_FAN_ON,
-                    entity_id=fan_entity,
-                    reason_code=ADVICE_TURN_ON_FAN,
+                    reason_code=boost_code,
                 )
             )
 
-    # 4. Radiator / heating advice
-    if has_heater and room_psy.temp_c < 22.5 and outdoor_temp_c < 18.0:
+    # 4. Radiator / heating advice (avoid trapping moisture without extraction)
+    if has_heater and room_psy.temp_c < 22.0 and outdoor_temp_c < 18.0:
         if cond.heating_schedule_on:
-            needs_boost = not cond.heater_active or (
-                heater_target_temp is not None and heater_target_temp < 21.5
-            )
-            if needs_boost and not cond.window_open:
+            if not cond.window_open and room_psy.rh_pct >= 65.0 and not cond.dehumidifier_active:
+                if cond.heater_active:
+                    items.append(
+                        AdviceItem(
+                            ADVICE_HEATING_NEEDS_VENTILATION,
+                            SEVERITY_WARNING,
+                            {"humidity": round(room_psy.rh_pct)},
+                        )
+                    )
+            elif not cond.window_open and (
+                not cond.heater_active
+                or (heater_target_temp is not None and heater_target_temp < 21.5)
+            ):
                 items.append(
                     AdviceItem(
                         ADVICE_RAISE_HEATING,
@@ -301,9 +331,9 @@ def evaluate_indoor_advice(
 
     # 6. General indoor quality baseline if no urgent items
     if not items:
-        if room_psy.vpd_kpa >= 1.2:
+        if room_psy.wet_bulb_depression_c >= 7.0:
             items.append(AdviceItem(ADVICE_OPTIMAL_CONDITIONS, SEVERITY_INFO))
-        elif room_psy.vpd_kpa >= 0.6:
+        elif room_psy.wet_bulb_depression_c >= 3.5:
             items.append(AdviceItem(ADVICE_GOOD_CONDITIONS, SEVERITY_INFO))
         else:
             items.append(AdviceItem(ADVICE_SLOW_CONDITIONS, SEVERITY_INFO))
@@ -379,20 +409,20 @@ def evaluate_outdoor_advice(
                 {"temp": round(cond.temp_c, 1)},
             )
         )
-    elif psy.vpd_kpa >= 1.2:
+    elif psy.wet_bulb_depression_c >= 7.0:
         items.append(
             AdviceItem(
                 ADVICE_OPTIMAL_CONDITIONS,
                 SEVERITY_INFO,
-                {"vpd": round(psy.vpd_kpa, 2)},
+                {"wbd": round(psy.wet_bulb_depression_c, 1)},
             )
         )
-    elif psy.vpd_kpa >= 0.5:
+    elif psy.wet_bulb_depression_c >= 3.0:
         items.append(
             AdviceItem(
                 ADVICE_GOOD_CONDITIONS,
                 SEVERITY_INFO,
-                {"vpd": round(psy.vpd_kpa, 2), "wind_kmh": round(cond.wind_kmh)},
+                {"wbd": round(psy.wet_bulb_depression_c, 1), "wind_kmh": round(cond.wind_kmh)},
             )
         )
     else:
@@ -400,7 +430,7 @@ def evaluate_outdoor_advice(
             AdviceItem(
                 ADVICE_SLOW_CONDITIONS,
                 SEVERITY_INFO,
-                {"vpd": round(psy.vpd_kpa, 2)},
+                {"wbd": round(psy.wet_bulb_depression_c, 1)},
             )
         )
 

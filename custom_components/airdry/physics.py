@@ -29,11 +29,19 @@ _MAGNUS_A = 0.61078
 _MAGNUS_B = 17.27
 _MAGNUS_C = 237.3
 
-# Empirical drying model base rates (% of a normal load per hour per kPa VPD)
-_INDOOR_BASE_COEFF = 8.2
-_OUTDOOR_BASE_COEFF = 9.0
-_MIN_VPD_INDOOR = 0.08
-_MIN_VPD_OUTDOOR = 0.06
+# Two-phase drying curve: constant-rate (0-70%) then falling-rate (70-100%)
+_FALLING_START_PCT = 70.0
+_FALLING_SPAN = 30.0
+_FALLING_MIN_FACTOR = 0.35
+_FALLING_SLOPE = 1.0 - _FALLING_MIN_FACTOR
+_FALLING_TOTAL_UNITS = (_FALLING_SPAN / _FALLING_SLOPE) * math.log(1.0 / _FALLING_MIN_FACTOR)
+TOTAL_EFFECTIVE_UNITS = _FALLING_START_PCT + _FALLING_TOTAL_UNITS
+
+# Empirical drying model base rates (effective units of a normal load per hour per °C WBD)
+_INDOOR_BASE_COEFF = 1.85
+_OUTDOOR_BASE_COEFF = 1.75
+_MIN_WBD_INDOOR = 0.4
+_MIN_WBD_OUTDOOR = 0.3
 _MIN_DRY_RATE = 0.8
 _REWET_RATE_PCT_H = 12.0
 
@@ -49,6 +57,8 @@ class Psychrometrics:
     vpd_kpa: float
     absolute_humidity_gm3: float
     dew_point_c: float
+    wet_bulb_c: float
+    wet_bulb_depression_c: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,8 +153,36 @@ def _clamp_calibration(factor: float) -> float:
     return clamp(factor, MIN_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR)
 
 
+def remaining_effective_units(progress_pct: float) -> float:
+    """Return remaining drying effort in effective units for a 0-100% progress."""
+    p = clamp(progress_pct, 0.0, 100.0)
+    if p >= 100.0:
+        return 0.0
+    if p >= _FALLING_START_PCT:
+        g = max(
+            _FALLING_MIN_FACTOR,
+            1.0 - _FALLING_SLOPE * ((p - _FALLING_START_PCT) / _FALLING_SPAN),
+        )
+        return (_FALLING_SPAN / _FALLING_SLOPE) * math.log(g / _FALLING_MIN_FACTOR)
+    return (_FALLING_START_PCT - p) + _FALLING_TOTAL_UNITS
+
+
+def progress_from_remaining_units(rem_units: float) -> float:
+    """Invert remaining_effective_units back to a 0-100% progress percentage."""
+    if rem_units <= 0.0:
+        return 100.0
+    if rem_units >= _FALLING_TOTAL_UNITS:
+        return clamp(_FALLING_START_PCT - (rem_units - _FALLING_TOTAL_UNITS), 0.0, _FALLING_START_PCT)
+    g = _FALLING_MIN_FACTOR * math.exp(_FALLING_SLOPE * rem_units / _FALLING_SPAN)
+    return clamp(
+        _FALLING_START_PCT + (_FALLING_SPAN / _FALLING_SLOPE) * (1.0 - g),
+        _FALLING_START_PCT,
+        100.0,
+    )
+
+
 def compute_psychrometrics(temp_c: float, rh_pct: float) -> Psychrometrics:
-    """Compute saturation vapor pressure, VPD, absolute humidity, and dew point."""
+    """Compute vapor pressure, VPD, AH, dew point, and Stull wet-bulb metrics."""
     rh = clamp(rh_pct, 1.0, 100.0)
     es = _MAGNUS_A * math.exp((_MAGNUS_B * temp_c) / (temp_c + _MAGNUS_C))
     ea = es * (rh / 100.0)
@@ -152,6 +190,17 @@ def compute_psychrometrics(temp_c: float, rh_pct: float) -> Psychrometrics:
     ah = (2167.0 * ea) / (temp_c + 273.15)
     gamma = math.log(rh / 100.0) + (_MAGNUS_B * temp_c) / (_MAGNUS_C + temp_c)
     dew_point = (_MAGNUS_C * gamma) / (_MAGNUS_B - gamma)
+
+    # Stull (2011) empirical wet-bulb temperature approximation (°C)
+    wet_bulb = (
+        temp_c * math.atan(0.151977 * math.sqrt(rh + 8.313659))
+        + math.atan(temp_c + rh)
+        - math.atan(rh - 1.676331)
+        + 0.00391838 * (rh ** 1.5) * math.atan(0.023101 * rh)
+        - 4.686035
+    )
+    wet_bulb_depression = max(0.0, temp_c - wet_bulb)
+
     return Psychrometrics(
         temp_c=temp_c,
         rh_pct=rh,
@@ -160,6 +209,8 @@ def compute_psychrometrics(temp_c: float, rh_pct: float) -> Psychrometrics:
         vpd_kpa=vpd,
         absolute_humidity_gm3=ah,
         dew_point_c=dew_point,
+        wet_bulb_c=wet_bulb,
+        wet_bulb_depression_c=wet_bulb_depression,
     )
 
 
@@ -167,7 +218,7 @@ def compute_indoor_rate(
     cond: IndoorConditions,
     calibration_factor: float = DEFAULT_CALIBRATION_FACTOR,
 ) -> float:
-    """Compute indoor drying rate (% of normal load per hour)."""
+    """Compute indoor drying rate (effective units of normal load per hour)."""
     psy = compute_psychrometrics(cond.temp_c, cond.rh_pct)
     delta_ah = psy.absolute_humidity_gm3 - cond.outdoor_ah_gm3
 
@@ -179,14 +230,14 @@ def compute_indoor_rate(
     # Combine active drying equipment with a physical cap to avoid runaway estimates
     f_equip = 1.00
     if cond.dehumidifier_active:
-        f_equip *= 1.75
+        f_equip *= 1.80
     if cond.ac_mode == "dry":
         f_equip *= 1.65
     elif cond.ac_mode in {"heat", "cool", "heat_cool", "fan_only"}:
         f_equip *= 1.45
     if cond.fan_active or cond.manual_boost_active:
-        f_equip *= 1.35
-    f_equip = min(f_equip, 2.35)
+        f_equip *= 1.55
+    f_equip = min(f_equip, 2.55)
 
     f_heat = 1.12 if (cond.heater_active and cond.heating_schedule_on) else 1.00
 
@@ -201,7 +252,7 @@ def compute_indoor_rate(
 
     rate = (
         _INDOOR_BASE_COEFF
-        * max(psy.vpd_kpa, _MIN_VPD_INDOOR)
+        * max(psy.wet_bulb_depression_c, _MIN_WBD_INDOOR)
         * f_air
         * f_equip
         * f_heat
@@ -222,7 +273,7 @@ def compute_outdoor_rate(
     sun_exposure: str = SUN_FULL,
     calibration_factor: float = DEFAULT_CALIBRATION_FACTOR,
 ) -> float:
-    """Compute outdoor drying rate (% of normal load per hour)."""
+    """Compute outdoor drying rate (effective units of normal load per hour)."""
     cal = _clamp_calibration(calibration_factor)
     rh = clamp(rh_pct, 1.0, 100.0)
     if is_raining and zone_type == ZONE_TYPE_OUTDOOR:
@@ -233,15 +284,15 @@ def compute_outdoor_rate(
     sun_factor_exp = SUN_EXPOSURE_FACTORS.get(sun_exposure, 1.0)
 
     eff_wind = max(0.0, wind_kmh) * wind_factor_exp
-    f_wind = 1.15 + 0.065 * min(eff_wind, 25.0)
-    base = _OUTDOOR_BASE_COEFF * max(psy.vpd_kpa, _MIN_VPD_OUTDOOR) * f_wind
+    f_wind = 1.0 + 0.36 * (min(eff_wind, 30.0) ** 0.6)
+    base = _OUTDOOR_BASE_COEFF * max(psy.wet_bulb_depression_c, _MIN_WBD_OUTDOOR) * f_wind
 
     if is_raining and zone_type == ZONE_TYPE_OUTDOOR_COVERED:
         if rh >= 96.0:
             return 0.0
         return max(_MIN_DRY_RATE, 0.65 * base * cal)
 
-    solar = min(12.0, max(0.0, uv_index) * 1.6) * sun_factor_exp
+    solar = min(14.0, max(0.0, uv_index) * 1.8) * sun_factor_exp
     return max(_MIN_DRY_RATE, (base + solar) * cal)
 
 
@@ -254,7 +305,7 @@ def _solar_from_condition(condition: str) -> float:
 
 
 def simulate_outdoor_drying(
-    remaining_normal_pct: float,
+    remaining_units_normal: float,
     current: OutdoorConditions,
     forecast: list[HourlyForecastPoint],
     zone: ZoneSpec,
@@ -275,7 +326,7 @@ def simulate_outdoor_drying(
         calibration_factor=zone.calibration_factor,
     )
 
-    if remaining_normal_pct <= 0.0:
+    if remaining_units_normal <= 0.0:
         return OutdoorSimulationResult(
             hours=0.0,
             completed=True,
@@ -294,7 +345,7 @@ def simulate_outdoor_drying(
         if forecast[0].rh_pct is not None:
             bias_rh = clamp(current.rh_pct - forecast[0].rh_pct, -25.0, 25.0)
 
-    rem = remaining_normal_pct
+    rem = remaining_units_normal
     elapsed_hours = 0.0
     completed = False
     first_rain_in_hours: int | None = None
@@ -410,13 +461,13 @@ def simulate_outdoor_drying(
     )
 
 
-def estimate_indoor_hours(remaining_normal_pct: float, rate_normal_pct_h: float) -> float:
-    """Estimate remaining hours for an indoor room given remaining normal-load %."""
-    if remaining_normal_pct <= 0.0:
+def estimate_indoor_hours(remaining_units_normal: float, rate_normal_pct_h: float) -> float:
+    """Estimate remaining hours for an indoor room given remaining effective units."""
+    if remaining_units_normal <= 0.0:
         return 0.0
     if rate_normal_pct_h <= 0.0:
         return MAX_INDOOR_HOURS
-    return min(MAX_INDOOR_HOURS, remaining_normal_pct / rate_normal_pct_h)
+    return min(MAX_INDOOR_HOURS, remaining_units_normal / rate_normal_pct_h)
 
 
 def load_factor_for(load_type: str) -> float:
@@ -431,7 +482,7 @@ def advance_progress(
     delta_minutes: float,
     is_getting_wet: bool = False,
 ) -> float:
-    """Advance drying progress percentage over delta_minutes."""
+    """Advance drying progress percentage over delta_minutes using the two-phase curve."""
     progress = clamp(current_progress, 0.0, 100.0)
     if delta_minutes <= 0.0:
         return progress
@@ -439,5 +490,6 @@ def advance_progress(
     if is_getting_wet:
         return max(0.0, progress - _REWET_RATE_PCT_H * delta_hours)
     load_factor = load_factor_for(load_type)
-    gain = (max(0.0, rate_normal_pct_h) / load_factor) * delta_hours
-    return min(100.0, progress + gain)
+    u_now = remaining_effective_units(progress)
+    u_next = max(0.0, u_now - (max(0.0, rate_normal_pct_h) / load_factor) * delta_hours)
+    return progress_from_remaining_units(u_next)
