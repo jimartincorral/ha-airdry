@@ -205,7 +205,7 @@ actions:
               message: >-
                 🧺 AirDry — {{ az.name }} ({{ az.load_type }})
                 Progress: {{ az.progress_pct }}% · Remaining: ~{{ az.time_remaining_hours }}h
-                Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · VPD: {{ az.vpd_kpa }} kPa
+                Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · WBD: {{ az.wet_bulb_depression_c }} °C · ΔAH: {{ az.delta_ah_gm3 }} g/m³
                 Advice: {{ az.primary_advice | replace('_', ' ') }}
                 Updated: {{ now().strftime('%H:%M:%S') }}
               inline_keyboard: "{{ kb }}"
@@ -244,7 +244,7 @@ actions:
               message: >-
                 🧺 AirDry — {{ az.name }} ({{ az.load_type }})
                 Progress: {{ az.progress_pct }}% · Remaining: ~{{ az.time_remaining_hours }}h
-                Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · VPD: {{ az.vpd_kpa }} kPa
+                Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · WBD: {{ az.wet_bulb_depression_c }} °C · ΔAH: {{ az.delta_ah_gm3 }} g/m³
                 Advice: {{ az.primary_advice | replace('_', ' ') }}
                 Updated: {{ now().strftime('%H:%M:%S') }}
               inline_keyboard: "{{ kb }}"
@@ -287,7 +287,7 @@ actions:
               message: >-
                 🧺 AirDry — {{ az.name }} ({{ az.load_type }})
                 Progress: {{ az.progress_pct }}% · Remaining: ~{{ az.time_remaining_hours }}h
-                Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · VPD: {{ az.vpd_kpa }} kPa
+                Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · WBD: {{ az.wet_bulb_depression_c }} °C · ΔAH: {{ az.delta_ah_gm3 }} g/m³
                 Advice: {{ az.primary_advice | replace('_', ' ') }}
                 Updated: {{ now().strftime('%H:%M:%S') }}
               inline_keyboard: "{{ kb }}"
