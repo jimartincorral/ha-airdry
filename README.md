@@ -9,9 +9,9 @@ Zero external Python dependencies. Configured entirely from the Home Assistant U
 ## Features
 
 - **Real drying session tracking:** start a load in any zone, run multiple loads simultaneously, move a load between zones while keeping accumulated progress, and close it with elapsed-time summary.
-- **Physics-based estimates:** Magnus-Tetens saturation vapor pressure, **vapor pressure deficit (VPD)**, **absolute humidity (g/m³)**, and dew point.
-- **48-hour outdoor simulation:** combines your local outdoor sensors (bias-corrected for the first 4 hours) with hourly `weather.get_forecasts`, wind exposure, sun exposure, rain gate, wind gust warnings, and sunset checks.
-- **Smart indoor advice:** compares **indoor vs. outdoor absolute humidity** (not misleading relative humidity) before advising whether to open or close windows, detects window + radiator waste, flags mold risk, and suggests dehumidifier, AC `dry`/`heat`, fan, or heating adjustments.
+- **Physics-based estimates:** Magnus-Tetens saturation vapor pressure, **Stull (2011) wet-bulb depression**, **vapor pressure deficit (VPD)**, **absolute humidity (g/m³)**, dew point, and a **two-phase drying curve** (constant-rate `0–70%` plus falling-rate `70–100%`).
+- **48-hour outdoor simulation:** combines your local outdoor sensors (bias-corrected for the first 4 hours) with hourly `weather.get_forecasts`, sublinear wind scaling (`v^0.6`), sun exposure, rain gate, wind gust warnings, and sunset checks.
+- **Smart indoor advice:** compares **indoor vs. outdoor absolute humidity** (not misleading relative humidity) before advising whether to open or close windows, detects window + radiator waste, warns when heating needs ventilation, flags mold risk, and prioritizes equipment by efficiency (dehumidifier, circulation fan, AC `dry` only when `T >= 21 °C` and `RH >= 60%`, or AC `heat` / heating adjustments).
 - **Device-linked actions:** one-tap `airdry.apply_recommended_action` triggers your linked AC, radiator, fan, dehumidifier, or manual boost switch.
 - **Manual calibration (v1.0):** per-zone speed factor (`0.5–2.0`, default `1.0`) to tune estimates to your rack density, spin speed, or microclimate.
 - **Decoupled channels:** ships with optional **Mobile App** and **Telegram** automation blueprints.
