@@ -1,0 +1,13 @@
+{
+  "domain": "airdry",
+  "name": "AirDry",
+  "after_dependencies": ["sun", "weather"],
+  "codeowners": ["@jimartincorral"],
+  "config_flow": true,
+  "documentation": "https://github.com/jimartincorral/ha-airdry",
+  "integration_type": "hub",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/jimartincorral/ha-airdry/issues",
+  "requirements": [],
+  "version": "1.0.0"
+}

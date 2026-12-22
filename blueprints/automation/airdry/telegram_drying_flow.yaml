@@ -1,0 +1,393 @@
+blueprint:
+  name: AirDry - Telegram Interactive Drying Flow
+  description: >
+    Manage AirDry sessions directly from Telegram using a command (default /tender)
+    and inline buttons to pick zone and load type, refresh estimates, move active
+    loads between zones, apply recommended climate actions, and mark clothes dry.
+  domain: automation
+  author: "@jimartincorral"
+  source_url: https://github.com/jimartincorral/ha-airdry/blob/main/blueprints/automation/airdry/telegram_drying_flow.yaml
+  homeassistant:
+    min_version: "2025.6.0"
+  input:
+    telegram:
+      name: Telegram bot
+      icon: mdi:send
+      input:
+        telegram_chat_id:
+          name: Default Telegram chat ID
+          description: Chat or group ID used for washer completion and optional alerts.
+          selector:
+            number:
+              mode: box
+              min: -999999999999999
+              max: 999999999999999
+              step: 1
+        command_name:
+          name: Telegram command
+          description: Slash command to open AirDry (works with @bot suffix in groups).
+          default: "/tender"
+          selector:
+            text:
+    zones:
+      name: AirDry zones
+      icon: mdi:tshirt-crew
+      input:
+        zone_1:
+          name: Zone 1 name
+          description: Exact AirDry zone name or subentry ID (e.g. Terrace).
+          selector:
+            text:
+        zone_2:
+          name: Zone 2 name
+          description: Exact AirDry zone name or subentry ID (e.g. Laundry room).
+          selector:
+            text:
+    alerts:
+      name: Optional proactive alerts
+      icon: mdi:bell-ring-outline
+      collapsed: true
+      input:
+        enable_dry_alert:
+          name: Send alert when estimated drying finishes
+          default: false
+          selector:
+            boolean:
+        enable_rain_alert:
+          name: Send alert on imminent rain for outdoor zones
+          default: false
+          selector:
+            boolean:
+
+mode: queued
+max: 10
+
+variables:
+  default_chat_id: !input telegram_chat_id
+  cmd_expected: !input command_name
+  z1: !input zone_1
+  z2: !input zone_2
+  send_dry_alert: !input enable_dry_alert
+  send_rain_alert: !input enable_rain_alert
+
+triggers:
+  - trigger: event
+    event_type: telegram_command
+    id: cmd
+  - trigger: event
+    event_type: telegram_callback
+    id: callback
+  - trigger: event
+    event_type: airdry_estimated_dry
+    id: estimated_dry
+  - trigger: event
+    event_type: airdry_rain_alert
+    id: rain_alert
+
+actions:
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: cmd
+          - "{{ trigger.platform == 'event' and (trigger.event.data.command | default('', true) | lower | regex_replace('@.*$', '')) == (cmd_expected | lower) }}"
+        sequence:
+          - variables:
+              chat_id: "{{ trigger.event.data.chat_id | default(default_chat_id, true) | int }}"
+          - action: airdry.evaluate
+            response_variable: eval_data
+          - variables:
+              active_zones: "{{ eval_data.zones | selectattr('session_active', 'eq', true) | list }}"
+              cmp_lines: >-
+                {% set ns = namespace(lines=[]) %}
+                {% for z in eval_data.zones | default([]) %}
+                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)'] %}
+                {% endfor %}
+                {{ ns.lines | join('\n') }}
+          - if:
+              - "{{ active_zones | length > 0 }}"
+            then:
+              - variables:
+                  az: "{{ active_zones[0] }}"
+                  other_zone: "{{ z2 if az.name | lower == z1 | lower else z1 }}"
+                  other_key: "{{ 'z2' if az.name | lower == z1 | lower else 'z1' }}"
+                  has_rec: "{{ (az.recommended_actions | default([])) | length > 0 }}"
+                  rec_type: "{{ az.recommended_actions[0].action_type if has_rec else '' }}"
+                  kb: >-
+                    {{ ([[['⚡ Apply: ' ~ (rec_type | replace('_', ' ')), '/airdry_apply_' ~ az.zone_id]]] if has_rec else []) + [[['🔄 Refresh', '/airdry_refresh_' ~ az.zone_id], ['↪️ Move to ' ~ other_zone, '/airdry_move_' ~ other_key ~ '_' ~ az.zone_id]], [['✅ Mark dry', '/airdry_done_' ~ az.zone_id]]] }}
+              - action: telegram_bot.send_message
+                data:
+                  chat_id: "{{ chat_id }}"
+                  parse_mode: plain_text
+                  message: >-
+                    🧺 AirDry — {{ az.name }} ({{ az.load_type }})
+                    Progress: {{ az.progress_pct }}% · Remaining: ~{{ az.time_remaining_hours }}h
+                    Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · VPD: {{ az.vpd_kpa }} kPa
+                    Advice: {{ az.primary_advice | replace('_', ' ') }}
+                    Updated: {{ now().strftime('%H:%M:%S') }}
+                  inline_keyboard: "{{ kb }}"
+            else:
+              - action: telegram_bot.send_message
+                data:
+                  chat_id: "{{ chat_id }}"
+                  parse_mode: plain_text
+                  message: "👕 Where did you hang the laundry?\n\n{{ cmp_lines }}"
+                  inline_keyboard:
+                    - - - "{{ z1 }}"
+                        - "/airdry_pick_z1"
+                      - - "{{ z2 }}"
+                        - "/airdry_pick_z2"
+
+      - conditions:
+          - condition: trigger
+            id: callback
+          - "{{ trigger.platform == 'event' and trigger.event.data.data in ['/airdry_pick_z1', '/airdry_pick_z2'] }}"
+        sequence:
+          - variables:
+              cb_id: "{{ trigger.event.data.id }}"
+              msg_id: "{{ trigger.event.data.message.message_id }}"
+              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
+              zkey: "{{ 'z1' if trigger.event.data.data == '/airdry_pick_z1' else 'z2' }}"
+              zname: "{{ z1 if trigger.event.data.data == '/airdry_pick_z1' else z2 }}"
+          - action: telegram_bot.answer_callback_query
+            data:
+              callback_query_id: "{{ cb_id }}"
+              message: "Zone: {{ zname }}"
+          - action: telegram_bot.edit_message
+            continue_on_error: true
+            data:
+              chat_id: "{{ chat_id }}"
+              message_id: "{{ msg_id }}"
+              parse_mode: plain_text
+              message: "Zone: {{ zname }}\nSelect load type:"
+              inline_keyboard:
+                - - - "Light"
+                    - "/airdry_start_{{ zkey }}_light"
+                  - - "Normal"
+                    - "/airdry_start_{{ zkey }}_normal"
+                  - - "Heavy"
+                    - "/airdry_start_{{ zkey }}_heavy"
+
+      - conditions:
+          - condition: trigger
+            id: callback
+          - "{{ trigger.platform == 'event' and trigger.event.data.data.startswith('/airdry_start_') }}"
+        sequence:
+          - variables:
+              cb_id: "{{ trigger.event.data.id }}"
+              msg_id: "{{ trigger.event.data.message.message_id }}"
+              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
+              parts: "{{ trigger.event.data.data.split('_') }}"
+              zkey: "{{ parts[2] }}"
+              zname: "{{ z1 if parts[2] == 'z1' else z2 }}"
+              load_choice: "{{ parts[3] }}"
+              other_zone: "{{ z2 if parts[2] == 'z1' else z1 }}"
+              other_key: "{{ 'z2' if parts[2] == 'z1' else 'z1' }}"
+          - action: airdry.start_drying
+            data:
+              zone: "{{ zname }}"
+              load_type: "{{ load_choice }}"
+            response_variable: az
+          - variables:
+              has_rec: "{{ (az.recommended_actions | default([])) | length > 0 }}"
+              rec_type: "{{ az.recommended_actions[0].action_type if has_rec else '' }}"
+              kb: >-
+                {{ ([[['⚡ Apply: ' ~ (rec_type | replace('_', ' ')), '/airdry_apply_' ~ az.zone_id]]] if has_rec else []) + [[['🔄 Refresh', '/airdry_refresh_' ~ az.zone_id], ['↪️ Move to ' ~ other_zone, '/airdry_move_' ~ other_key ~ '_' ~ az.zone_id]], [['✅ Mark dry', '/airdry_done_' ~ az.zone_id]]] }}
+          - action: telegram_bot.answer_callback_query
+            data:
+              callback_query_id: "{{ cb_id }}"
+              message: "Tracking started"
+          - action: telegram_bot.edit_message
+            continue_on_error: true
+            data:
+              chat_id: "{{ chat_id }}"
+              message_id: "{{ msg_id }}"
+              parse_mode: plain_text
+              message: >-
+                🧺 AirDry — {{ az.name }} ({{ az.load_type }})
+                Progress: {{ az.progress_pct }}% · Remaining: ~{{ az.time_remaining_hours }}h
+                Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · VPD: {{ az.vpd_kpa }} kPa
+                Advice: {{ az.primary_advice | replace('_', ' ') }}
+                Updated: {{ now().strftime('%H:%M:%S') }}
+              inline_keyboard: "{{ kb }}"
+
+      - conditions:
+          - condition: trigger
+            id: callback
+          - "{{ trigger.platform == 'event' and trigger.event.data.data.startswith('/airdry_refresh_') }}"
+        sequence:
+          - variables:
+              cb_id: "{{ trigger.event.data.id }}"
+              msg_id: "{{ trigger.event.data.message.message_id }}"
+              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
+              zid: "{{ trigger.event.data.data | replace('/airdry_refresh_', '') }}"
+          - action: airdry.evaluate
+            data:
+              zone: "{{ zid }}"
+            response_variable: az
+          - variables:
+              other_zone: "{{ z2 if az.name | lower == z1 | lower else z1 }}"
+              other_key: "{{ 'z2' if az.name | lower == z1 | lower else 'z1' }}"
+              has_rec: "{{ (az.recommended_actions | default([])) | length > 0 }}"
+              rec_type: "{{ az.recommended_actions[0].action_type if has_rec else '' }}"
+              kb: >-
+                {{ ([[['⚡ Apply: ' ~ (rec_type | replace('_', ' ')), '/airdry_apply_' ~ az.zone_id]]] if has_rec else []) + [[['🔄 Refresh', '/airdry_refresh_' ~ az.zone_id], ['↪️ Move to ' ~ other_zone, '/airdry_move_' ~ other_key ~ '_' ~ az.zone_id]], [['✅ Mark dry', '/airdry_done_' ~ az.zone_id]]] }}
+          - action: telegram_bot.answer_callback_query
+            data:
+              callback_query_id: "{{ cb_id }}"
+              message: "Updated"
+          - action: telegram_bot.edit_message
+            continue_on_error: true
+            data:
+              chat_id: "{{ chat_id }}"
+              message_id: "{{ msg_id }}"
+              parse_mode: plain_text
+              message: >-
+                🧺 AirDry — {{ az.name }} ({{ az.load_type }})
+                Progress: {{ az.progress_pct }}% · Remaining: ~{{ az.time_remaining_hours }}h
+                Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · VPD: {{ az.vpd_kpa }} kPa
+                Advice: {{ az.primary_advice | replace('_', ' ') }}
+                Updated: {{ now().strftime('%H:%M:%S') }}
+              inline_keyboard: "{{ kb }}"
+
+      - conditions:
+          - condition: trigger
+            id: callback
+          - "{{ trigger.platform == 'event' and trigger.event.data.data.startswith('/airdry_move_') }}"
+        sequence:
+          - variables:
+              cb_id: "{{ trigger.event.data.id }}"
+              msg_id: "{{ trigger.event.data.message.message_id }}"
+              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
+              payload: "{{ trigger.event.data.data | replace('/airdry_move_', '') }}"
+              dst_key: "{{ payload[:2] }}"
+              src_zid: "{{ payload[3:] }}"
+              dst_name: "{{ z1 if dst_key == 'z1' else z2 }}"
+              other_zone: "{{ z2 if dst_key == 'z1' else z1 }}"
+              other_key: "{{ 'z2' if dst_key == 'z1' else 'z1' }}"
+          - action: airdry.move_drying
+            data:
+              from_zone: "{{ src_zid }}"
+              to_zone: "{{ dst_name }}"
+            response_variable: az
+          - variables:
+              has_rec: "{{ (az.recommended_actions | default([])) | length > 0 }}"
+              rec_type: "{{ az.recommended_actions[0].action_type if has_rec else '' }}"
+              kb: >-
+                {{ ([[['⚡ Apply: ' ~ (rec_type | replace('_', ' ')), '/airdry_apply_' ~ az.zone_id]]] if has_rec else []) + [[['🔄 Refresh', '/airdry_refresh_' ~ az.zone_id], ['↪️ Move to ' ~ other_zone, '/airdry_move_' ~ other_key ~ '_' ~ az.zone_id]], [['✅ Mark dry', '/airdry_done_' ~ az.zone_id]]] }}
+          - action: telegram_bot.answer_callback_query
+            data:
+              callback_query_id: "{{ cb_id }}"
+              message: "Moved to {{ dst_name }}"
+          - action: telegram_bot.edit_message
+            continue_on_error: true
+            data:
+              chat_id: "{{ chat_id }}"
+              message_id: "{{ msg_id }}"
+              parse_mode: plain_text
+              message: >-
+                🧺 AirDry — {{ az.name }} ({{ az.load_type }})
+                Progress: {{ az.progress_pct }}% · Remaining: ~{{ az.time_remaining_hours }}h
+                Temp: {{ az.temperature_c }} °C · RH: {{ az.humidity_pct }}% · VPD: {{ az.vpd_kpa }} kPa
+                Advice: {{ az.primary_advice | replace('_', ' ') }}
+                Updated: {{ now().strftime('%H:%M:%S') }}
+              inline_keyboard: "{{ kb }}"
+
+      - conditions:
+          - condition: trigger
+            id: callback
+          - "{{ trigger.platform == 'event' and trigger.event.data.data.startswith('/airdry_apply_') }}"
+        sequence:
+          - variables:
+              cb_id: "{{ trigger.event.data.id }}"
+              msg_id: "{{ trigger.event.data.message.message_id }}"
+              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
+              zid: "{{ trigger.event.data.data | replace('/airdry_apply_', '') }}"
+          - action: airdry.apply_recommended_action
+            data:
+              zone: "{{ zid }}"
+            response_variable: res
+          - variables:
+              az: "{{ res.zone }}"
+              other_zone: "{{ z2 if az.name | lower == z1 | lower else z1 }}"
+              other_key: "{{ 'z2' if az.name | lower == z1 | lower else 'z1' }}"
+          - action: telegram_bot.answer_callback_query
+            data:
+              callback_query_id: "{{ cb_id }}"
+              message: "Action applied"
+          - action: telegram_bot.edit_message
+            continue_on_error: true
+            data:
+              chat_id: "{{ chat_id }}"
+              message_id: "{{ msg_id }}"
+              parse_mode: plain_text
+              message: >-
+                🧺 AirDry — {{ az.name }} ({{ az.load_type }})
+                Progress: {{ az.progress_pct }}% · Remaining: ~{{ az.time_remaining_hours }}h
+                Advice: {{ az.primary_advice | replace('_', ' ') }}
+                Updated: {{ now().strftime('%H:%M:%S') }}
+              inline_keyboard:
+                - - - "🔄 Refresh"
+                    - "/airdry_refresh_{{ az.zone_id }}"
+                  - - "↪️ Move to {{ other_zone }}"
+                    - "/airdry_move_{{ other_key }}_{{ az.zone_id }}"
+                - - - "✅ Mark dry"
+                    - "/airdry_done_{{ az.zone_id }}"
+
+      - conditions:
+          - condition: trigger
+            id: callback
+          - "{{ trigger.platform == 'event' and trigger.event.data.data.startswith('/airdry_done_') }}"
+        sequence:
+          - variables:
+              cb_id: "{{ trigger.event.data.id }}"
+              msg_id: "{{ trigger.event.data.message.message_id }}"
+              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
+              zid: "{{ trigger.event.data.data | replace('/airdry_done_', '') }}"
+          - action: airdry.finish_drying
+            data:
+              zone: "{{ zid }}"
+            response_variable: done
+          - action: telegram_bot.answer_callback_query
+            data:
+              callback_query_id: "{{ cb_id }}"
+              message: "Finished"
+          - action: telegram_bot.edit_message
+            continue_on_error: true
+            data:
+              chat_id: "{{ chat_id }}"
+              message_id: "{{ msg_id }}"
+              parse_mode: plain_text
+              message: "✅ Laundry collected from {{ done.zone_name }} ({{ done.elapsed_hours }}h)."
+              inline_keyboard: []
+
+      - conditions:
+          - condition: trigger
+            id: estimated_dry
+          - "{{ send_dry_alert and trigger.platform == 'event' }}"
+        sequence:
+          - action: telegram_bot.send_message
+            data:
+              chat_id: "{{ default_chat_id | int }}"
+              parse_mode: plain_text
+              message: "✅ Estimated drying complete in {{ trigger.event.data.zone_name }}."
+              inline_keyboard:
+                - - - "✅ Mark dry"
+                    - "/airdry_done_{{ trigger.event.data.zone_id }}"
+                  - - "🔄 Refresh"
+                    - "/airdry_refresh_{{ trigger.event.data.zone_id }}"
+
+      - conditions:
+          - condition: trigger
+            id: rain_alert
+          - "{{ send_rain_alert and trigger.platform == 'event' }}"
+        sequence:
+          - action: telegram_bot.send_message
+            data:
+              chat_id: "{{ default_chat_id | int }}"
+              parse_mode: plain_text
+              message: >-
+                🌧️ Rain alert for {{ trigger.event.data.zone_name }}
+                ({{ 'raining now' if trigger.event.data.raining_now else 'forecast ' ~ trigger.event.data.rain_probability ~ '%' }}).
+              inline_keyboard:
+                - - - "✅ Mark dry"
+                    - "/airdry_done_{{ trigger.event.data.zone_id }}"

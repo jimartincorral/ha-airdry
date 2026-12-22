@@ -1,0 +1,235 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Configurar hub de AirDry",
+        "description": "Configura el proveedor meteorológico compartido y los sensores exteriores opcionales. Después podrás añadir zonas de secado como subentradas.",
+        "data": {
+          "name": "Nombre del hub",
+          "weather_entity": "Entidad meteorológica principal (previsión horaria)",
+          "fallback_weather_entity": "Entidad meteorológica de respaldo",
+          "outdoor_temp_sensor": "Sensor de temperatura exterior",
+          "outdoor_humidity_sensor": "Sensor de humedad exterior",
+          "heating_schedule_entity": "Horario o sensor binario de calefacción central"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Este hub de AirDry ya está configurado."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opciones de AirDry",
+        "data": {
+          "default_load_type": "Tipo de carga por defecto",
+          "update_interval": "Intervalo de actualización",
+          "rain_prob_threshold": "Umbral de probabilidad de lluvia",
+          "wind_gust_threshold": "Umbral de aviso de rachas de viento",
+          "mold_rh_threshold": "Umbral de humedad para riesgo de moho"
+        }
+      }
+    }
+  },
+  "config_subentries": {
+    "zone": {
+      "entry_type": "Zona de secado",
+      "initiate_flow": {
+        "user": "Añadir zona de secado",
+        "reconfigure": "Reconfigurar zona de secado"
+      },
+      "step": {
+        "user": {
+          "title": "Añadir zona de secado",
+          "data": {
+            "name": "Nombre de la zona",
+            "zone_type": "Tipo de zona",
+            "area_id": "Área de Home Assistant"
+          }
+        },
+        "indoor": {
+          "title": "Configurar zona interior",
+          "data": {
+            "name": "Nombre de la zona",
+            "area_id": "Área de Home Assistant",
+            "temp_sensor": "Sensor de temperatura",
+            "humidity_sensor": "Sensor de humedad",
+            "window_sensors": "Sensores de ventana o puerta",
+            "ac_entity": "Aire acondicionado / bomba de calor",
+            "heater_entities": "Radiadores o calefactores",
+            "fan_entities": "Ventiladores",
+            "dehumidifier_entity": "Deshumidificador",
+            "has_manual_boost": "Tiene AC o ventilador no integrado (crea interruptor manual)",
+            "calibration_factor": "Factor manual de calibración de velocidad (0.5–2.0)"
+          }
+        },
+        "outdoor": {
+          "title": "Configurar zona exterior",
+          "data": {
+            "name": "Nombre de la zona",
+            "area_id": "Área de Home Assistant",
+            "temp_sensor": "Sensor de temperatura local (opcional)",
+            "humidity_sensor": "Sensor de humedad local (opcional)",
+            "wind_exposure": "Exposición al viento",
+            "sun_exposure": "Exposición solar",
+            "calibration_factor": "Factor manual de calibración de velocidad (0.5–2.0)"
+          }
+        },
+        "reconfigure": {
+          "title": "Reconfigurar zona de secado",
+          "data": {
+            "name": "Nombre de la zona",
+            "area_id": "Área de Home Assistant",
+            "temp_sensor": "Sensor de temperatura",
+            "humidity_sensor": "Sensor de humedad",
+            "window_sensors": "Sensores de ventana o puerta",
+            "ac_entity": "Aire acondicionado / bomba de calor",
+            "heater_entities": "Radiadores o calefactores",
+            "fan_entities": "Ventiladores",
+            "dehumidifier_entity": "Deshumidificador",
+            "has_manual_boost": "Tiene AC o ventilador no integrado (crea interruptor manual)",
+            "wind_exposure": "Exposición al viento",
+            "sun_exposure": "Exposición solar",
+            "calibration_factor": "Factor manual de calibración de velocidad (0.5–2.0)"
+          }
+        }
+      },
+      "abort": {
+        "reconfigure_successful": "Zona de secado actualizada."
+      }
+    }
+  },
+  "selector": {
+    "zone_type": {
+      "options": {
+        "indoor": "Habitación interior",
+        "outdoor": "Exterior (aire libre)",
+        "outdoor_covered": "Exterior (cubierto)"
+      }
+    },
+    "load_type": {
+      "options": {
+        "light": "Ligera",
+        "normal": "Normal",
+        "heavy": "Gruesa / Toallas",
+        "delicate": "Delicada"
+      }
+    },
+    "wind_exposure": {
+      "options": {
+        "exposed": "Expuesto",
+        "partial": "Parcial",
+        "sheltered": "Protegido"
+      }
+    },
+    "sun_exposure": {
+      "options": {
+        "full_sun": "Sol directo",
+        "partial_sun": "Semisombra",
+        "shade": "Sombra"
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "best_drying_zone": {
+        "name": "Mejor zona de secado"
+      },
+      "active_sessions": {
+        "name": "Sesiones activas"
+      },
+      "status": {
+        "name": "Estado",
+        "state": {
+          "idle": "Inactiva",
+          "drying": "Secando",
+          "dry": "Seca (estimado)",
+          "rain_alert": "Alerta de lluvia"
+        }
+      },
+      "drying_time_estimate": {
+        "name": "Tiempo estimado de secado"
+      },
+      "time_remaining": {
+        "name": "Tiempo restante"
+      },
+      "estimated_ready": {
+        "name": "Hora estimada"
+      },
+      "drying_progress": {
+        "name": "Progreso de secado"
+      },
+      "primary_advice": {
+        "name": "Consejo principal",
+        "state": {
+          "optimal_conditions": "Condiciones óptimas",
+          "good_conditions": "Buenas condiciones",
+          "slow_conditions": "Secado lento",
+          "open_window": "Abre la ventana (más seco fuera)",
+          "ventilate_briefly": "Ventila brevemente (10–15 min)",
+          "close_window_humid": "Cierra la ventana (más húmedo fuera)",
+          "close_window_cold": "Cierra la ventana (frío fuera)",
+          "close_window_rain": "Mantén la ventana cerrada (lloviendo)",
+          "window_open_good": "Ventana abierta con aire exterior más seco",
+          "turn_off_heating_window": "Cierra la ventana o apaga el radiador",
+          "turn_on_dehumidifier": "Enciende el deshumidificador",
+          "turn_on_ac_dry": "Pon el AC en modo deshumidificar",
+          "turn_on_ac_heat": "Pon el AC en modo calor",
+          "turn_on_fan": "Pon un ventilador para mover el aire",
+          "raise_heating": "Sube la temperatura del radiador",
+          "heating_off_schedule": "Calefacción central fuera de horario",
+          "mold_risk_high": "Humedad alta / riesgo de moho",
+          "faster_outdoors": "Secado más rápido disponible fuera",
+          "bring_inside_rain_now": "Mete la ropa (lloviendo ahora)",
+          "bring_inside_rain_soon": "Mete la ropa (lluvia prevista)",
+          "covered_rain_slow": "Lluvia cerca (secado lento bajo techo)",
+          "secure_clothes_wind": "Asegura las pinzas (rachas fuertes)",
+          "bring_inside_sunset": "Pásala dentro antes de anochecer si sigue húmeda",
+          "cold_slow_drying": "Secado muy lento por baja temperatura"
+        }
+      },
+      "vpd": {
+        "name": "Déficit de presión de vapor"
+      },
+      "absolute_humidity": {
+        "name": "Humedad absoluta"
+      }
+    },
+    "binary_sensor": {
+      "drying_active": {
+        "name": "Secado activo"
+      },
+      "rain_risk": {
+        "name": "Riesgo de lluvia"
+      },
+      "mold_risk": {
+        "name": "Riesgo de moho"
+      }
+    },
+    "select": {
+      "load_type": {
+        "name": "Tipo de carga",
+        "state": {
+          "light": "Ligera",
+          "normal": "Normal",
+          "heavy": "Gruesa / Toallas",
+          "delicate": "Delicada"
+        }
+      }
+    },
+    "button": {
+      "start_drying": {
+        "name": "Empezar secado"
+      },
+      "mark_dry": {
+        "name": "Marcar seca"
+      }
+    },
+    "switch": {
+      "manual_boost": {
+        "name": "AC / ventilador manual"
+      }
+    }
+  }
+}

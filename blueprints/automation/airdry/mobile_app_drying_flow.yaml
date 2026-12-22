@@ -1,0 +1,215 @@
+blueprint:
+  name: AirDry - Mobile App Drying Flow
+  description: >
+    Connect a washing machine completion state to AirDry using actionable Home Assistant
+    Mobile App notifications. Ask where the laundry was hung, show the drying estimate and
+    advice, apply recommended climate actions, and optionally receive dry and rain alerts.
+  domain: automation
+  author: "@jimartincorral"
+  source_url: https://github.com/jimartincorral/ha-airdry/blob/main/blueprints/automation/airdry/mobile_app_drying_flow.yaml
+  homeassistant:
+    min_version: "2025.6.0"
+  input:
+    washer:
+      name: Washing machine
+      icon: mdi:washing-machine
+      input:
+        washer_entity:
+          name: Washer state sensor
+          description: Entity whose state changes when a wash cycle finishes.
+          selector:
+            entity:
+              domain:
+                - sensor
+                - binary_sensor
+                - input_boolean
+        washer_finished_state:
+          name: Finished state
+          description: State value that indicates the wash cycle has completed.
+          default: "finished"
+          selector:
+            text:
+    zones:
+      name: AirDry zones
+      icon: mdi:tshirt-crew
+      input:
+        zone_1:
+          name: Zone 1 name
+          description: Exact AirDry zone name or subentry ID (e.g. Terrace).
+          selector:
+            text:
+        zone_2:
+          name: Zone 2 name
+          description: Exact AirDry zone name or subentry ID (e.g. Laundry room).
+          selector:
+            text:
+        zone_3:
+          name: Zone 3 name (optional)
+          description: Optional third AirDry zone name or subentry ID.
+          default: ""
+          selector:
+            text:
+    notifications:
+      name: Mobile App notification
+      icon: mdi:cellphone-message
+      input:
+        notify_action:
+          name: Mobile App notify action
+          description: Action name for your phone (e.g. notify.mobile_app_pixel_9).
+          selector:
+            text:
+    alerts:
+      name: Optional proactive alerts
+      icon: mdi:bell-ring-outline
+      collapsed: true
+      input:
+        enable_dry_alert:
+          name: Notify when estimated drying finishes
+          default: true
+          selector:
+            boolean:
+        enable_rain_alert:
+          name: Notify on imminent rain alert for outdoor zones
+          default: true
+          selector:
+            boolean:
+
+mode: queued
+max: 10
+
+variables:
+  washer_entity_id: !input washer_entity
+  washer_done_state: !input washer_finished_state
+  z1: !input zone_1
+  z2: !input zone_2
+  z3: !input zone_3
+  notify_target: !input notify_action
+  send_dry_alert: !input enable_dry_alert
+  send_rain_alert: !input enable_rain_alert
+
+triggers:
+  - trigger: state
+    entity_id: !input washer_entity
+    id: washer_state
+  - trigger: event
+    event_type: mobile_app_notification_action
+    id: mobile_action
+  - trigger: event
+    event_type: airdry_estimated_dry
+    id: estimated_dry
+  - trigger: event
+    event_type: airdry_rain_alert
+    id: rain_alert
+
+actions:
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: washer_state
+          - "{{ trigger.to_state is not none and trigger.to_state.state == washer_done_state and (trigger.from_state is none or trigger.from_state.state != washer_done_state) }}"
+        sequence:
+          - action: airdry.evaluate
+            response_variable: eval_data
+          - variables:
+              summary_lines: >-
+                {% set ns = namespace(lines=[]) %}
+                {% for z in eval_data.zones | default([]) %}
+                  {% set ns.lines = ns.lines + [z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h'] %}
+                {% endfor %}
+                {{ ns.lines | join(' · ') }}
+              action_buttons: >-
+                {{ [{'action': 'AIRDRY_START_1', 'title': z1}, {'action': 'AIRDRY_START_2', 'title': z2}] + ([{'action': 'AIRDRY_START_3', 'title': z3}] if z3 | trim != '' else []) }}
+          - action: "{{ notify_target }}"
+            data:
+              title: "🧺 Laundry finished — where did you hang it?"
+              message: "{{ summary_lines if summary_lines else 'Choose a drying zone to track progress.' }}"
+              data:
+                tag: airdry_prompt
+                actions: "{{ action_buttons }}"
+
+      - conditions:
+          - condition: trigger
+            id: mobile_action
+          - "{{ trigger.platform == 'event' and trigger.event.data.action in ['AIRDRY_START_1', 'AIRDRY_START_2', 'AIRDRY_START_3'] }}"
+        sequence:
+          - variables:
+              chosen_zone: >-
+                {% if trigger.event.data.action == 'AIRDRY_START_1' %}{{ z1 }}
+                {% elif trigger.event.data.action == 'AIRDRY_START_2' %}{{ z2 }}
+                {% else %}{{ z3 }}{% endif %}
+          - action: airdry.start_drying
+            data:
+              zone: "{{ chosen_zone }}"
+            response_variable: started
+          - variables:
+              has_rec: "{{ (started.recommended_actions | default([])) | length > 0 }}"
+              first_rec: "{{ started.recommended_actions[0].action_type if has_rec else '' }}"
+              btns: >-
+                {{ ([{'action': 'AIRDRY_APPLY_' ~ started.zone_id ~ '::' ~ first_rec, 'title': '⚡ Apply tip'}] if has_rec else []) + [{'action': 'AIRDRY_DONE_' ~ started.zone_id, 'title': '✅ Mark dry'}] }}
+          - action: "{{ notify_target }}"
+            data:
+              title: "AirDry: {{ started.name }}"
+              message: "Estimated ~{{ started.time_remaining_hours }}h · Tip: {{ started.primary_advice | replace('_', ' ') }}"
+              data:
+                tag: "airdry_{{ started.zone_id }}"
+                actions: "{{ btns }}"
+
+      - conditions:
+          - condition: trigger
+            id: mobile_action
+          - "{{ trigger.platform == 'event' and trigger.event.data.action.startswith('AIRDRY_APPLY_') }}"
+        sequence:
+          - variables:
+              raw_payload: "{{ trigger.event.data.action | replace('AIRDRY_APPLY_', '') }}"
+              target_zone: "{{ raw_payload.split('::')[0] }}"
+              target_action: "{{ raw_payload.split('::')[1] if '::' in raw_payload else '' }}"
+          - action: airdry.apply_recommended_action
+            data:
+              zone: "{{ target_zone }}"
+              action_type: "{{ target_action }}"
+          - action: "{{ notify_target }}"
+            data:
+              title: "AirDry updated"
+              message: "Recommended action applied ({{ target_action | replace('_', ' ') }})."
+
+      - conditions:
+          - condition: trigger
+            id: mobile_action
+          - "{{ trigger.platform == 'event' and trigger.event.data.action.startswith('AIRDRY_DONE_') }}"
+        sequence:
+          - variables:
+              target_zone: "{{ trigger.event.data.action | replace('AIRDRY_DONE_', '') }}"
+          - action: airdry.finish_drying
+            data:
+              zone: "{{ target_zone }}"
+            response_variable: done
+          - action: "{{ notify_target }}"
+            data:
+              title: "AirDry: {{ done.zone_name }} finished"
+              message: "Session closed after {{ done.elapsed_hours }}h."
+
+      - conditions:
+          - condition: trigger
+            id: estimated_dry
+          - "{{ send_dry_alert and trigger.platform == 'event' }}"
+        sequence:
+          - action: "{{ notify_target }}"
+            data:
+              title: "✅ Laundry likely dry ({{ trigger.event.data.zone_name }})"
+              message: "Estimated progress reached 100%. Check if it is ready to bring in."
+              data:
+                actions:
+                  - action: "AIRDRY_DONE_{{ trigger.event.data.zone_id }}"
+                    title: "✅ Mark dry"
+
+      - conditions:
+          - condition: trigger
+            id: rain_alert
+          - "{{ send_rain_alert and trigger.platform == 'event' }}"
+        sequence:
+          - action: "{{ notify_target }}"
+            data:
+              title: "🌧️ Rain alert: {{ trigger.event.data.zone_name }}"
+              message: >-
+                {% if trigger.event.data.raining_now %}It is raining now. Consider bringing clothes inside.
+                {% else %}Rain forecast ({{ trigger.event.data.rain_probability }}%). Consider moving clothes inside.{% endif %}

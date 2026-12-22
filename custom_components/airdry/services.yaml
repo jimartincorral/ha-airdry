@@ -1,0 +1,131 @@
+start_drying:
+  name: Start drying
+  description: Start or restart an active laundry drying session in a configured AirDry zone.
+  fields:
+    zone:
+      name: Zone
+      description: Drying zone name or subentry ID.
+      required: true
+      example: Terrace
+      selector:
+        text:
+    load_type:
+      name: Load type
+      description: Optional load thickness multiplier. Defaults to the zone's current selection.
+      required: false
+      selector:
+        select:
+          options:
+            - light
+            - normal
+            - heavy
+            - delicate
+    initial_progress:
+      name: Initial progress
+      description: Starting progress percentage (0-100).
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+    entry_id:
+      name: Hub entry ID
+      description: Optional config entry ID when multiple AirDry hubs are configured.
+      required: false
+      selector:
+        text:
+
+move_drying:
+  name: Move drying
+  description: Move an active drying session to another zone while keeping accumulated progress and start time.
+  fields:
+    from_zone:
+      name: From zone
+      description: Source drying zone name or subentry ID.
+      required: true
+      example: Terrace
+      selector:
+        text:
+    to_zone:
+      name: To zone
+      description: Destination drying zone name or subentry ID.
+      required: true
+      example: Laundry room
+      selector:
+        text:
+    entry_id:
+      name: Hub entry ID
+      description: Optional config entry ID when multiple AirDry hubs are configured.
+      required: false
+      selector:
+        text:
+
+finish_drying:
+  name: Finish drying
+  description: Close an active drying session and return a summary of elapsed time and final progress.
+  fields:
+    zone:
+      name: Zone
+      description: Drying zone name or subentry ID.
+      required: true
+      example: Terrace
+      selector:
+        text:
+    entry_id:
+      name: Hub entry ID
+      description: Optional config entry ID when multiple AirDry hubs are configured.
+      required: false
+      selector:
+        text:
+
+evaluate:
+  name: Evaluate zones
+  description: Refresh sensors and return psychrometric metrics, drying estimates, and structured advice for one or all zones.
+  fields:
+    zone:
+      name: Zone
+      description: Optional drying zone name or subentry ID. Leave empty to evaluate all zones.
+      required: false
+      selector:
+        text:
+    entry_id:
+      name: Hub entry ID
+      description: Optional config entry ID when multiple AirDry hubs are configured.
+      required: false
+      selector:
+        text:
+
+apply_recommended_action:
+  name: Apply recommended action
+  description: Execute a recommended climate control action for a drying zone (such as AC dry mode, heating adjustment, fan, dehumidifier, or manual boost).
+  fields:
+    zone:
+      name: Zone
+      description: Drying zone name or subentry ID.
+      required: true
+      example: Laundry room
+      selector:
+        text:
+    action_type:
+      name: Action type
+      description: Optional specific action type to execute. Defaults to the first recommended action.
+      required: false
+      selector:
+        select:
+          options:
+            - ac_dry
+            - ac_heat
+            - fan_on
+            - dehumidifier_on
+            - heating_up
+            - heating_off
+            - manual_boost_on
+    entry_id:
+      name: Hub entry ID
+      description: Optional config entry ID when multiple AirDry hubs are configured.
+      required: false
+      selector:
+        text:

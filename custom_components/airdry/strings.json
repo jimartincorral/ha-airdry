@@ -1,0 +1,235 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up AirDry hub",
+        "description": "Configure the shared weather provider and optional outdoor reference sensors. Add drying zones afterwards as subentries.",
+        "data": {
+          "name": "Hub name",
+          "weather_entity": "Primary weather entity (hourly forecast)",
+          "fallback_weather_entity": "Fallback weather entity",
+          "outdoor_temp_sensor": "Outdoor temperature sensor",
+          "outdoor_humidity_sensor": "Outdoor humidity sensor",
+          "heating_schedule_entity": "Central heating schedule or binary sensor"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "This AirDry hub is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "AirDry options",
+        "data": {
+          "default_load_type": "Default load type",
+          "update_interval": "Update interval",
+          "rain_prob_threshold": "Rain probability threshold",
+          "wind_gust_threshold": "Strong wind gust alert threshold",
+          "mold_rh_threshold": "Indoor mold risk humidity threshold"
+        }
+      }
+    }
+  },
+  "config_subentries": {
+    "zone": {
+      "entry_type": "Drying zone",
+      "initiate_flow": {
+        "user": "Add drying zone",
+        "reconfigure": "Reconfigure drying zone"
+      },
+      "step": {
+        "user": {
+          "title": "Add drying zone",
+          "data": {
+            "name": "Zone name",
+            "zone_type": "Zone type",
+            "area_id": "Home Assistant area"
+          }
+        },
+        "indoor": {
+          "title": "Configure indoor drying zone",
+          "data": {
+            "name": "Zone name",
+            "area_id": "Home Assistant area",
+            "temp_sensor": "Temperature sensor",
+            "humidity_sensor": "Humidity sensor",
+            "window_sensors": "Window or door sensors",
+            "ac_entity": "Air conditioner / heat pump",
+            "heater_entities": "Radiators or heaters",
+            "fan_entities": "Fans",
+            "dehumidifier_entity": "Dehumidifier",
+            "has_manual_boost": "Has non-integrated AC or fan (creates manual boost switch)",
+            "calibration_factor": "Manual speed calibration factor (0.5–2.0)"
+          }
+        },
+        "outdoor": {
+          "title": "Configure outdoor drying zone",
+          "data": {
+            "name": "Zone name",
+            "area_id": "Home Assistant area",
+            "temp_sensor": "Local temperature sensor (optional)",
+            "humidity_sensor": "Local humidity sensor (optional)",
+            "wind_exposure": "Wind exposure",
+            "sun_exposure": "Sun exposure",
+            "calibration_factor": "Manual speed calibration factor (0.5–2.0)"
+          }
+        },
+        "reconfigure": {
+          "title": "Reconfigure drying zone",
+          "data": {
+            "name": "Zone name",
+            "area_id": "Home Assistant area",
+            "temp_sensor": "Temperature sensor",
+            "humidity_sensor": "Humidity sensor",
+            "window_sensors": "Window or door sensors",
+            "ac_entity": "Air conditioner / heat pump",
+            "heater_entities": "Radiators or heaters",
+            "fan_entities": "Fans",
+            "dehumidifier_entity": "Dehumidifier",
+            "has_manual_boost": "Has non-integrated AC or fan (creates manual boost switch)",
+            "wind_exposure": "Wind exposure",
+            "sun_exposure": "Sun exposure",
+            "calibration_factor": "Manual speed calibration factor (0.5–2.0)"
+          }
+        }
+      },
+      "abort": {
+        "reconfigure_successful": "Drying zone updated."
+      }
+    }
+  },
+  "selector": {
+    "zone_type": {
+      "options": {
+        "indoor": "Indoor room",
+        "outdoor": "Outdoor (open air)",
+        "outdoor_covered": "Outdoor (covered)"
+      }
+    },
+    "load_type": {
+      "options": {
+        "light": "Light",
+        "normal": "Normal",
+        "heavy": "Heavy / Towels",
+        "delicate": "Delicate"
+      }
+    },
+    "wind_exposure": {
+      "options": {
+        "exposed": "Exposed",
+        "partial": "Partial",
+        "sheltered": "Sheltered"
+      }
+    },
+    "sun_exposure": {
+      "options": {
+        "full_sun": "Full sun",
+        "partial_sun": "Partial sun",
+        "shade": "Shade"
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "best_drying_zone": {
+        "name": "Best drying zone"
+      },
+      "active_sessions": {
+        "name": "Active sessions"
+      },
+      "status": {
+        "name": "Status",
+        "state": {
+          "idle": "Idle",
+          "drying": "Drying",
+          "dry": "Dry (estimated)",
+          "rain_alert": "Rain alert"
+        }
+      },
+      "drying_time_estimate": {
+        "name": "Drying time estimate"
+      },
+      "time_remaining": {
+        "name": "Time remaining"
+      },
+      "estimated_ready": {
+        "name": "Estimated ready"
+      },
+      "drying_progress": {
+        "name": "Drying progress"
+      },
+      "primary_advice": {
+        "name": "Primary advice",
+        "state": {
+          "optimal_conditions": "Optimal conditions",
+          "good_conditions": "Good conditions",
+          "slow_conditions": "Slow drying conditions",
+          "open_window": "Open window (drier outside)",
+          "ventilate_briefly": "Ventilate briefly (10–15 min)",
+          "close_window_humid": "Close window (more humid outside)",
+          "close_window_cold": "Close window (cold outside)",
+          "close_window_rain": "Keep window closed (raining)",
+          "window_open_good": "Window open with drier outdoor air",
+          "turn_off_heating_window": "Close window or turn off heating",
+          "turn_on_dehumidifier": "Turn on dehumidifier",
+          "turn_on_ac_dry": "Turn on AC in dry mode",
+          "turn_on_ac_heat": "Turn on AC in heat mode",
+          "turn_on_fan": "Turn on fan for airflow",
+          "raise_heating": "Raise radiator temperature",
+          "heating_off_schedule": "Central heating is off schedule",
+          "mold_risk_high": "High humidity / mold risk",
+          "faster_outdoors": "Faster drying available outdoors",
+          "bring_inside_rain_now": "Bring clothes inside (raining now)",
+          "bring_inside_rain_soon": "Bring clothes inside (rain forecast)",
+          "covered_rain_slow": "Rain nearby (slow drying under cover)",
+          "secure_clothes_wind": "Secure clothes (strong wind gusts)",
+          "bring_inside_sunset": "Move inside before nightfall if damp",
+          "cold_slow_drying": "Very slow drying due to low temperature"
+        }
+      },
+      "vpd": {
+        "name": "Vapor pressure deficit"
+      },
+      "absolute_humidity": {
+        "name": "Absolute humidity"
+      }
+    },
+    "binary_sensor": {
+      "drying_active": {
+        "name": "Drying active"
+      },
+      "rain_risk": {
+        "name": "Rain risk"
+      },
+      "mold_risk": {
+        "name": "Mold risk"
+      }
+    },
+    "select": {
+      "load_type": {
+        "name": "Load type",
+        "state": {
+          "light": "Light",
+          "normal": "Normal",
+          "heavy": "Heavy / Towels",
+          "delicate": "Delicate"
+        }
+      }
+    },
+    "button": {
+      "start_drying": {
+        "name": "Start drying"
+      },
+      "mark_dry": {
+        "name": "Mark dry"
+      }
+    },
+    "switch": {
+      "manual_boost": {
+        "name": "Manual AC / fan boost"
+      }
+    }
+  }
+}

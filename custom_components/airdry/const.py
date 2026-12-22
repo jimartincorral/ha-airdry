@@ -1,0 +1,238 @@
+"""Constants for the AirDry integration (no Home Assistant imports)."""
+
+from __future__ import annotations
+
+DOMAIN = "airdry"
+SUBENTRY_TYPE_ZONE = "zone"
+STORAGE_VERSION = 1
+
+MANUFACTURER = "AirDry"
+MODEL_HUB = "Drying Hub"
+MODEL_ZONE = "Drying Zone"
+
+# Zone types
+ZONE_TYPE_INDOOR = "indoor"
+ZONE_TYPE_OUTDOOR = "outdoor"
+ZONE_TYPE_OUTDOOR_COVERED = "outdoor_covered"
+ZONE_TYPES: tuple[str, ...] = (
+    ZONE_TYPE_INDOOR,
+    ZONE_TYPE_OUTDOOR,
+    ZONE_TYPE_OUTDOOR_COVERED,
+)
+OUTDOOR_ZONE_TYPES: frozenset[str] = frozenset(
+    {ZONE_TYPE_OUTDOOR, ZONE_TYPE_OUTDOOR_COVERED}
+)
+
+# Load types and drying duration multipliers (relative to normal = 1.0)
+LOAD_LIGHT = "light"
+LOAD_NORMAL = "normal"
+LOAD_HEAVY = "heavy"
+LOAD_DELICATE = "delicate"
+LOAD_TYPES: tuple[str, ...] = (
+    LOAD_LIGHT,
+    LOAD_NORMAL,
+    LOAD_HEAVY,
+    LOAD_DELICATE,
+)
+LOAD_FACTORS: dict[str, float] = {
+    LOAD_LIGHT: 0.65,
+    LOAD_NORMAL: 1.00,
+    LOAD_HEAVY: 1.55,
+    LOAD_DELICATE: 0.80,
+}
+
+# Outdoor exposure factors
+WIND_EXPOSED = "exposed"
+WIND_PARTIAL = "partial"
+WIND_SHELTERED = "sheltered"
+WIND_EXPOSURE_OPTIONS: tuple[str, ...] = (
+    WIND_EXPOSED,
+    WIND_PARTIAL,
+    WIND_SHELTERED,
+)
+WIND_EXPOSURE_FACTORS: dict[str, float] = {
+    WIND_EXPOSED: 1.00,
+    WIND_PARTIAL: 0.72,
+    WIND_SHELTERED: 0.45,
+}
+
+SUN_FULL = "full_sun"
+SUN_PARTIAL = "partial_sun"
+SUN_SHADE = "shade"
+SUN_EXPOSURE_OPTIONS: tuple[str, ...] = (
+    SUN_FULL,
+    SUN_PARTIAL,
+    SUN_SHADE,
+)
+SUN_EXPOSURE_FACTORS: dict[str, float] = {
+    SUN_FULL: 1.00,
+    SUN_PARTIAL: 0.55,
+    SUN_SHADE: 0.15,
+}
+
+# Zone status enum values
+STATUS_IDLE = "idle"
+STATUS_DRYING = "drying"
+STATUS_DRY = "dry"
+STATUS_RAIN_ALERT = "rain_alert"
+ZONE_STATUSES: tuple[str, ...] = (
+    STATUS_IDLE,
+    STATUS_DRYING,
+    STATUS_DRY,
+    STATUS_RAIN_ALERT,
+)
+
+# Weather conditions treated as active precipitation
+RAIN_CONDITIONS: frozenset[str] = frozenset(
+    {
+        "rainy",
+        "pouring",
+        "lightning-rainy",
+        "hail",
+        "snowy",
+        "snowy-rainy",
+    }
+)
+
+# Structured advice codes (translated via translations/*.json)
+ADVICE_OPTIMAL_CONDITIONS = "optimal_conditions"
+ADVICE_GOOD_CONDITIONS = "good_conditions"
+ADVICE_SLOW_CONDITIONS = "slow_conditions"
+ADVICE_OPEN_WINDOW = "open_window"
+ADVICE_VENTILATE_BRIEFLY = "ventilate_briefly"
+ADVICE_CLOSE_WINDOW_HUMID = "close_window_humid"
+ADVICE_CLOSE_WINDOW_COLD = "close_window_cold"
+ADVICE_CLOSE_WINDOW_RAIN = "close_window_rain"
+ADVICE_WINDOW_OPEN_GOOD = "window_open_good"
+ADVICE_TURN_OFF_HEATING_WINDOW = "turn_off_heating_window"
+ADVICE_TURN_ON_DEHUMIDIFIER = "turn_on_dehumidifier"
+ADVICE_TURN_ON_AC_DRY = "turn_on_ac_dry"
+ADVICE_TURN_ON_AC_HEAT = "turn_on_ac_heat"
+ADVICE_TURN_ON_FAN = "turn_on_fan"
+ADVICE_RAISE_HEATING = "raise_heating"
+ADVICE_HEATING_OFF_SCHEDULE = "heating_off_schedule"
+ADVICE_MOLD_RISK_HIGH = "mold_risk_high"
+ADVICE_FASTER_OUTDOORS = "faster_outdoors"
+ADVICE_BRING_INSIDE_RAIN_NOW = "bring_inside_rain_now"
+ADVICE_BRING_INSIDE_RAIN_SOON = "bring_inside_rain_soon"
+ADVICE_COVERED_RAIN_SLOW = "covered_rain_slow"
+ADVICE_SECURE_CLOTHES_WIND = "secure_clothes_wind"
+ADVICE_BRING_INSIDE_SUNSET = "bring_inside_sunset"
+ADVICE_COLD_SLOW_DRYING = "cold_slow_drying"
+
+ALL_ADVICE_CODES: tuple[str, ...] = (
+    ADVICE_OPTIMAL_CONDITIONS,
+    ADVICE_GOOD_CONDITIONS,
+    ADVICE_SLOW_CONDITIONS,
+    ADVICE_OPEN_WINDOW,
+    ADVICE_VENTILATE_BRIEFLY,
+    ADVICE_CLOSE_WINDOW_HUMID,
+    ADVICE_CLOSE_WINDOW_COLD,
+    ADVICE_CLOSE_WINDOW_RAIN,
+    ADVICE_WINDOW_OPEN_GOOD,
+    ADVICE_TURN_OFF_HEATING_WINDOW,
+    ADVICE_TURN_ON_DEHUMIDIFIER,
+    ADVICE_TURN_ON_AC_DRY,
+    ADVICE_TURN_ON_AC_HEAT,
+    ADVICE_TURN_ON_FAN,
+    ADVICE_RAISE_HEATING,
+    ADVICE_HEATING_OFF_SCHEDULE,
+    ADVICE_MOLD_RISK_HIGH,
+    ADVICE_FASTER_OUTDOORS,
+    ADVICE_BRING_INSIDE_RAIN_NOW,
+    ADVICE_BRING_INSIDE_RAIN_SOON,
+    ADVICE_COVERED_RAIN_SLOW,
+    ADVICE_SECURE_CLOTHES_WIND,
+    ADVICE_BRING_INSIDE_SUNSET,
+    ADVICE_COLD_SLOW_DRYING,
+)
+
+# Severity ranking (lower number = higher priority)
+SEVERITY_CRITICAL = "critical"
+SEVERITY_WARNING = "warning"
+SEVERITY_ACTION = "action"
+SEVERITY_INFO = "info"
+SEVERITY_ORDER: dict[str, int] = {
+    SEVERITY_CRITICAL: 0,
+    SEVERITY_WARNING: 1,
+    SEVERITY_ACTION: 2,
+    SEVERITY_INFO: 3,
+}
+
+# Actionable recommendation types
+ACTION_AC_DRY = "ac_dry"
+ACTION_AC_HEAT = "ac_heat"
+ACTION_FAN_ON = "fan_on"
+ACTION_DEHUMIDIFIER_ON = "dehumidifier_on"
+ACTION_HEATING_UP = "heating_up"
+ACTION_HEATING_OFF = "heating_off"
+ACTION_MANUAL_BOOST_ON = "manual_boost_on"
+
+# Bus events
+EVENT_SESSION_STARTED = "airdry_session_started"
+EVENT_ESTIMATED_DRY = "airdry_estimated_dry"
+EVENT_RAIN_ALERT = "airdry_rain_alert"
+EVENT_ADVICE_CHANGED = "airdry_advice_changed"
+EVENT_SESSION_FINISHED = "airdry_session_finished"
+
+# Services / Actions
+SERVICE_START_DRYING = "start_drying"
+SERVICE_MOVE_DRYING = "move_drying"
+SERVICE_FINISH_DRYING = "finish_drying"
+SERVICE_EVALUATE = "evaluate"
+SERVICE_APPLY_RECOMMENDED_ACTION = "apply_recommended_action"
+
+# Service field names
+ATTR_ENTRY_ID = "entry_id"
+ATTR_ZONE = "zone"
+ATTR_FROM_ZONE = "from_zone"
+ATTR_TO_ZONE = "to_zone"
+ATTR_LOAD_TYPE = "load_type"
+ATTR_INITIAL_PROGRESS = "initial_progress"
+ATTR_ACTION_TYPE = "action_type"
+
+# Hub configuration keys
+CONF_NAME = "name"
+CONF_WEATHER_ENTITY = "weather_entity"
+CONF_FALLBACK_WEATHER_ENTITY = "fallback_weather_entity"
+CONF_OUTDOOR_TEMP_SENSOR = "outdoor_temp_sensor"
+CONF_OUTDOOR_HUMIDITY_SENSOR = "outdoor_humidity_sensor"
+CONF_HEATING_SCHEDULE_ENTITY = "heating_schedule_entity"
+
+# Hub options keys
+CONF_DEFAULT_LOAD_TYPE = "default_load_type"
+CONF_UPDATE_INTERVAL = "update_interval"
+CONF_RAIN_PROB_THRESHOLD = "rain_prob_threshold"
+CONF_WIND_GUST_THRESHOLD = "wind_gust_threshold"
+CONF_MOLD_RH_THRESHOLD = "mold_rh_threshold"
+
+# Zone subentry keys
+CONF_ZONE_TYPE = "zone_type"
+CONF_AREA_ID = "area_id"
+CONF_TEMP_SENSOR = "temp_sensor"
+CONF_HUMIDITY_SENSOR = "humidity_sensor"
+CONF_WINDOW_SENSORS = "window_sensors"
+CONF_AC_ENTITY = "ac_entity"
+CONF_HEATER_ENTITIES = "heater_entities"
+CONF_FAN_ENTITIES = "fan_entities"
+CONF_DEHUMIDIFIER_ENTITY = "dehumidifier_entity"
+CONF_HAS_MANUAL_BOOST = "has_manual_boost"
+CONF_WIND_EXPOSURE = "wind_exposure"
+CONF_SUN_EXPOSURE = "sun_exposure"
+CONF_CALIBRATION_FACTOR = "calibration_factor"
+
+# Defaults & bounds
+DEFAULT_HUB_NAME = "AirDry"
+DEFAULT_UPDATE_INTERVAL = 10  # minutes
+DEFAULT_RAIN_PROB_THRESHOLD = 60  # %
+DEFAULT_WIND_GUST_THRESHOLD = 35.0  # km/h
+DEFAULT_MOLD_RH_THRESHOLD = 70.0  # %
+DEFAULT_CALIBRATION_FACTOR = 1.0
+DEFAULT_TARGET_HEATING_TEMP = 23.0  # °C
+DEFAULT_TARGET_AC_HEAT_TEMP = 21.5  # °C
+MIN_CALIBRATION_FACTOR = 0.5
+MAX_CALIBRATION_FACTOR = 2.0
+MAX_SIMULATION_HOURS = 48
+MAX_INDOOR_HOURS = 72.0
+MAX_DELTA_MINUTES = 120.0
+DEBOUNCE_SECONDS = 2.0

@@ -1,0 +1,443 @@
+"""Pure-Python psychrometric and laundry drying physics model for AirDry."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from .const import (
+    DEFAULT_CALIBRATION_FACTOR,
+    DEFAULT_RAIN_PROB_THRESHOLD,
+    LOAD_FACTORS,
+    LOAD_NORMAL,
+    MAX_CALIBRATION_FACTOR,
+    MAX_INDOOR_HOURS,
+    MAX_SIMULATION_HOURS,
+    MIN_CALIBRATION_FACTOR,
+    RAIN_CONDITIONS,
+    SUN_EXPOSURE_FACTORS,
+    SUN_FULL,
+    WIND_EXPOSED,
+    WIND_EXPOSURE_FACTORS,
+    ZONE_TYPE_OUTDOOR,
+    ZONE_TYPE_OUTDOOR_COVERED,
+)
+
+# Magnus-Tetens saturation vapor pressure constants (kPa, °C)
+_MAGNUS_A = 0.61078
+_MAGNUS_B = 17.27
+_MAGNUS_C = 237.3
+
+# Empirical drying model base rates (% of a normal load per hour per kPa VPD)
+_INDOOR_BASE_COEFF = 8.2
+_OUTDOOR_BASE_COEFF = 9.0
+_MIN_VPD_INDOOR = 0.08
+_MIN_VPD_OUTDOOR = 0.06
+_MIN_DRY_RATE = 0.8
+_REWET_RATE_PCT_H = 12.0
+
+
+@dataclass(frozen=True, slots=True)
+class Psychrometrics:
+    """Thermodynamic moisture metrics for air at a given temperature and RH."""
+
+    temp_c: float
+    rh_pct: float
+    saturation_vapor_pressure_kpa: float
+    actual_vapor_pressure_kpa: float
+    vpd_kpa: float
+    absolute_humidity_gm3: float
+    dew_point_c: float
+
+
+@dataclass(frozen=True, slots=True)
+class HourlyForecastPoint:
+    """Normalized hourly weather forecast point."""
+
+    dt: datetime
+    temp_c: float
+    rh_pct: float | None = None
+    wind_kmh: float = 0.0
+    wind_gust_kmh: float | None = None
+    uv_index: float | None = None
+    condition: str = ""
+    precipitation_mm: float = 0.0
+    precipitation_probability: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class OutdoorConditions:
+    """Current outdoor atmospheric measurements."""
+
+    temp_c: float
+    rh_pct: float
+    wind_kmh: float = 0.0
+    wind_gust_kmh: float = 0.0
+    uv_index: float = 0.0
+    condition: str = ""
+    is_raining: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class IndoorConditions:
+    """Current indoor room measurements and equipment state."""
+
+    temp_c: float
+    rh_pct: float
+    outdoor_ah_gm3: float
+    window_open: bool = False
+    heater_active: bool = False
+    heating_schedule_on: bool = True
+    dehumidifier_active: bool = False
+    ac_mode: str = "off"
+    fan_active: bool = False
+    manual_boost_active: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneSpec:
+    """Static physical configuration of a drying zone."""
+
+    zone_id: str
+    name: str
+    zone_type: str
+    wind_exposure: str = WIND_EXPOSED
+    sun_exposure: str = SUN_FULL
+    calibration_factor: float = DEFAULT_CALIBRATION_FACTOR
+
+
+@dataclass(slots=True)
+class SessionState:
+    """Mutable state of an active drying session."""
+
+    started_at: datetime
+    load_type: str = LOAD_NORMAL
+    progress_pct: float = 0.0
+    last_tick_at: datetime | None = None
+    dry_event_sent: bool = False
+    rain_alert_sent: bool = False
+    last_primary_advice: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OutdoorSimulationResult:
+    """Result of the 48-hour outdoor drying simulation."""
+
+    hours: float
+    completed: bool
+    exceeds_48h: bool
+    first_rain_in_hours: int | None
+    first_rain_at: datetime | None
+    first_rain_prob: int
+    max_wind_gust_kmh: float
+    current_rate_pct_h: float
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    """Clamp value into the closed interval [low, high]."""
+    return max(low, min(high, value))
+
+
+def _clamp_calibration(factor: float) -> float:
+    return clamp(factor, MIN_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR)
+
+
+def compute_psychrometrics(temp_c: float, rh_pct: float) -> Psychrometrics:
+    """Compute saturation vapor pressure, VPD, absolute humidity, and dew point."""
+    rh = clamp(rh_pct, 1.0, 100.0)
+    es = _MAGNUS_A * math.exp((_MAGNUS_B * temp_c) / (temp_c + _MAGNUS_C))
+    ea = es * (rh / 100.0)
+    vpd = max(0.0, es - ea)
+    ah = (2167.0 * ea) / (temp_c + 273.15)
+    gamma = math.log(rh / 100.0) + (_MAGNUS_B * temp_c) / (_MAGNUS_C + temp_c)
+    dew_point = (_MAGNUS_C * gamma) / (_MAGNUS_B - gamma)
+    return Psychrometrics(
+        temp_c=temp_c,
+        rh_pct=rh,
+        saturation_vapor_pressure_kpa=es,
+        actual_vapor_pressure_kpa=ea,
+        vpd_kpa=vpd,
+        absolute_humidity_gm3=ah,
+        dew_point_c=dew_point,
+    )
+
+
+def compute_indoor_rate(
+    cond: IndoorConditions,
+    calibration_factor: float = DEFAULT_CALIBRATION_FACTOR,
+) -> float:
+    """Compute indoor drying rate (% of normal load per hour)."""
+    psy = compute_psychrometrics(cond.temp_c, cond.rh_pct)
+    delta_ah = psy.absolute_humidity_gm3 - cond.outdoor_ah_gm3
+
+    if cond.window_open:
+        f_air = 1.30 if delta_ah > 0.5 else 1.12
+    else:
+        f_air = 1.00
+
+    # Combine active drying equipment with a physical cap to avoid runaway estimates
+    f_equip = 1.00
+    if cond.dehumidifier_active:
+        f_equip *= 1.75
+    if cond.ac_mode == "dry":
+        f_equip *= 1.65
+    elif cond.ac_mode in {"heat", "cool", "heat_cool", "fan_only"}:
+        f_equip *= 1.45
+    if cond.fan_active or cond.manual_boost_active:
+        f_equip *= 1.35
+    f_equip = min(f_equip, 2.35)
+
+    f_heat = 1.12 if (cond.heater_active and cond.heating_schedule_on) else 1.00
+
+    any_air_assist = (
+        cond.window_open
+        or cond.fan_active
+        or cond.manual_boost_active
+        or cond.dehumidifier_active
+        or cond.ac_mode != "off"
+    )
+    f_stagnation = 0.85 if (psy.rh_pct >= 75.0 and not any_air_assist) else 1.00
+
+    rate = (
+        _INDOOR_BASE_COEFF
+        * max(psy.vpd_kpa, _MIN_VPD_INDOOR)
+        * f_air
+        * f_equip
+        * f_heat
+        * f_stagnation
+        * _clamp_calibration(calibration_factor)
+    )
+    return max(_MIN_DRY_RATE, rate)
+
+
+def compute_outdoor_rate(
+    temp_c: float,
+    rh_pct: float,
+    wind_kmh: float,
+    uv_index: float,
+    is_raining: bool,
+    zone_type: str = ZONE_TYPE_OUTDOOR,
+    wind_exposure: str = WIND_EXPOSED,
+    sun_exposure: str = SUN_FULL,
+    calibration_factor: float = DEFAULT_CALIBRATION_FACTOR,
+) -> float:
+    """Compute outdoor drying rate (% of normal load per hour)."""
+    cal = _clamp_calibration(calibration_factor)
+    rh = clamp(rh_pct, 1.0, 100.0)
+    if is_raining and zone_type == ZONE_TYPE_OUTDOOR:
+        return 0.0
+
+    psy = compute_psychrometrics(temp_c, rh)
+    wind_factor_exp = WIND_EXPOSURE_FACTORS.get(wind_exposure, 1.0)
+    sun_factor_exp = SUN_EXPOSURE_FACTORS.get(sun_exposure, 1.0)
+
+    eff_wind = max(0.0, wind_kmh) * wind_factor_exp
+    f_wind = 1.15 + 0.065 * min(eff_wind, 25.0)
+    base = _OUTDOOR_BASE_COEFF * max(psy.vpd_kpa, _MIN_VPD_OUTDOOR) * f_wind
+
+    if is_raining and zone_type == ZONE_TYPE_OUTDOOR_COVERED:
+        if rh >= 96.0:
+            return 0.0
+        return max(_MIN_DRY_RATE, 0.65 * base * cal)
+
+    solar = min(12.0, max(0.0, uv_index) * 1.6) * sun_factor_exp
+    return max(_MIN_DRY_RATE, (base + solar) * cal)
+
+
+def _solar_from_condition(condition: str) -> float:
+    if condition == "sunny":
+        return 2.0
+    if condition == "partlycloudy":
+        return 1.0
+    return 0.0
+
+
+def simulate_outdoor_drying(
+    remaining_normal_pct: float,
+    current: OutdoorConditions,
+    forecast: list[HourlyForecastPoint],
+    zone: ZoneSpec,
+    rain_prob_threshold: int = DEFAULT_RAIN_PROB_THRESHOLD,
+    now_dt: datetime | None = None,
+) -> OutdoorSimulationResult:
+    """Simulate hour-by-hour outdoor drying for up to 48 hours."""
+    ref_now = now_dt or (forecast[0].dt if forecast else datetime.now().astimezone())
+    current_rate = compute_outdoor_rate(
+        temp_c=current.temp_c,
+        rh_pct=current.rh_pct,
+        wind_kmh=current.wind_kmh,
+        uv_index=current.uv_index,
+        is_raining=current.is_raining,
+        zone_type=zone.zone_type,
+        wind_exposure=zone.wind_exposure,
+        sun_exposure=zone.sun_exposure,
+        calibration_factor=zone.calibration_factor,
+    )
+
+    if remaining_normal_pct <= 0.0:
+        return OutdoorSimulationResult(
+            hours=0.0,
+            completed=True,
+            exceeds_48h=False,
+            first_rain_in_hours=0 if current.is_raining else None,
+            first_rain_at=ref_now if current.is_raining else None,
+            first_rain_prob=100 if current.is_raining else 0,
+            max_wind_gust_kmh=max(current.wind_gust_kmh, current.wind_kmh),
+            current_rate_pct_h=current_rate,
+        )
+
+    bias_t = 0.0
+    bias_rh = 0.0
+    if forecast:
+        bias_t = clamp(current.temp_c - forecast[0].temp_c, -5.0, 5.0)
+        if forecast[0].rh_pct is not None:
+            bias_rh = clamp(current.rh_pct - forecast[0].rh_pct, -25.0, 25.0)
+
+    rem = remaining_normal_pct
+    elapsed_hours = 0.0
+    completed = False
+    first_rain_in_hours: int | None = None
+    first_rain_at: datetime | None = None
+    first_rain_prob = 0
+    max_gust = max(current.wind_gust_kmh, current.wind_kmh)
+
+    for idx in range(MAX_SIMULATION_HOURS):
+        if completed:
+            break
+
+        weight = max(0.0, (4.0 - idx) / 4.0)
+        if idx == 0:
+            fp0 = forecast[0] if forecast else None
+            pprob_h = fp0.precipitation_probability if fp0 else 0.0
+            prec_h = fp0.precipitation_mm if fp0 else 0.0
+            is_rain_h = (
+                current.is_raining
+                or prec_h > 0.1
+                or pprob_h >= rain_prob_threshold
+            )
+            dt_h = fp0.dt if fp0 else ref_now
+            gust_h = max(current.wind_gust_kmh, current.wind_kmh)
+            rate_h = (
+                compute_outdoor_rate(
+                    temp_c=current.temp_c,
+                    rh_pct=current.rh_pct,
+                    wind_kmh=current.wind_kmh,
+                    uv_index=current.uv_index,
+                    is_raining=is_rain_h,
+                    zone_type=zone.zone_type,
+                    wind_exposure=zone.wind_exposure,
+                    sun_exposure=zone.sun_exposure,
+                    calibration_factor=zone.calibration_factor,
+                )
+                if is_rain_h != current.is_raining
+                else current_rate
+            )
+        elif idx < len(forecast):
+            fh = forecast[idx]
+            dt_h = fh.dt
+            t_h = fh.temp_c + bias_t * weight
+            rh_base = fh.rh_pct if fh.rh_pct is not None else current.rh_pct
+            rh_h = clamp(rh_base + bias_rh * weight, 10.0, 100.0)
+            wind_h = max(0.0, fh.wind_kmh)
+            gust_h = max(wind_h, fh.wind_gust_kmh if fh.wind_gust_kmh is not None else wind_h)
+            uv_h = (
+                max(0.0, fh.uv_index)
+                if fh.uv_index is not None
+                else _solar_from_condition(fh.condition)
+            )
+            pprob_h = fh.precipitation_probability
+            is_rain_h = (
+                fh.condition in RAIN_CONDITIONS
+                or fh.precipitation_mm > 0.1
+                or pprob_h >= rain_prob_threshold
+            )
+            rate_h = compute_outdoor_rate(
+                temp_c=t_h,
+                rh_pct=rh_h,
+                wind_kmh=wind_h,
+                uv_index=uv_h,
+                is_raining=is_rain_h,
+                zone_type=zone.zone_type,
+                wind_exposure=zone.wind_exposure,
+                sun_exposure=zone.sun_exposure,
+                calibration_factor=zone.calibration_factor,
+            )
+        else:
+            dt_h = ref_now + timedelta(hours=idx)
+            gust_h = max(current.wind_gust_kmh, current.wind_kmh)
+            pprob_h = 0.0
+            is_rain_h = False
+            rate_h = compute_outdoor_rate(
+                temp_c=current.temp_c,
+                rh_pct=current.rh_pct,
+                wind_kmh=current.wind_kmh,
+                uv_index=0.0,
+                is_raining=False,
+                zone_type=zone.zone_type,
+                wind_exposure=zone.wind_exposure,
+                sun_exposure=zone.sun_exposure,
+                calibration_factor=zone.calibration_factor,
+            )
+
+        if gust_h > max_gust:
+            max_gust = gust_h
+
+        if is_rain_h and first_rain_in_hours is None:
+            first_rain_in_hours = idx
+            first_rain_at = dt_h
+            first_rain_prob = round(pprob_h if not (idx == 0 and current.is_raining) else 100.0)
+
+        if rate_h <= 0.0:
+            elapsed_hours += 1.0
+        elif rem <= rate_h:
+            elapsed_hours += rem / rate_h
+            rem = 0.0
+            completed = True
+        else:
+            rem -= rate_h
+            elapsed_hours += 1.0
+
+    return OutdoorSimulationResult(
+        hours=min(float(MAX_SIMULATION_HOURS), elapsed_hours),
+        completed=completed,
+        exceeds_48h=not completed,
+        first_rain_in_hours=first_rain_in_hours,
+        first_rain_at=first_rain_at,
+        first_rain_prob=first_rain_prob,
+        max_wind_gust_kmh=max_gust,
+        current_rate_pct_h=current_rate,
+    )
+
+
+def estimate_indoor_hours(remaining_normal_pct: float, rate_normal_pct_h: float) -> float:
+    """Estimate remaining hours for an indoor room given remaining normal-load %."""
+    if remaining_normal_pct <= 0.0:
+        return 0.0
+    if rate_normal_pct_h <= 0.0:
+        return MAX_INDOOR_HOURS
+    return min(MAX_INDOOR_HOURS, remaining_normal_pct / rate_normal_pct_h)
+
+
+def load_factor_for(load_type: str) -> float:
+    """Return the drying duration multiplier for the given load type."""
+    return LOAD_FACTORS.get(load_type, 1.0)
+
+
+def advance_progress(
+    current_progress: float,
+    rate_normal_pct_h: float,
+    load_type: str,
+    delta_minutes: float,
+    is_getting_wet: bool = False,
+) -> float:
+    """Advance drying progress percentage over delta_minutes."""
+    progress = clamp(current_progress, 0.0, 100.0)
+    if delta_minutes <= 0.0:
+        return progress
+    delta_hours = delta_minutes / 60.0
+    if is_getting_wet:
+        return max(0.0, progress - _REWET_RATE_PCT_H * delta_hours)
+    load_factor = load_factor_for(load_type)
+    gain = (max(0.0, rate_normal_pct_h) / load_factor) * delta_hours
+    return min(100.0, progress + gain)
