@@ -145,6 +145,25 @@
         "partial_sun": "Partial sun",
         "shade": "Shade"
       }
+    },
+    "feedback": {
+      "options": {
+        "none": "No feedback",
+        "just_right": "Just right",
+        "already_dry": "Already dry",
+        "still_damp": "Still damp"
+      }
+    },
+    "action_type": {
+      "options": {
+        "ac_dry": "AC in dry mode",
+        "ac_heat": "AC in heat mode",
+        "fan_on": "Turn on fan",
+        "dehumidifier_on": "Turn on dehumidifier",
+        "heating_up": "Raise heating",
+        "heating_off": "Turn off heating",
+        "manual_boost_on": "Turn on manual AC / fan"
+      }
     }
   },
   "entity": {
@@ -247,6 +266,195 @@
       "manual_boost": {
         "name": "Manual AC / fan boost"
       }
+    }
+  },
+  "services": {
+    "start_drying": {
+      "name": "Start drying",
+      "description": "Start a new laundry drying load in a configured AirDry zone (supports multiple concurrent loads per zone).",
+      "fields": {
+        "zone": {
+          "name": "Zone",
+          "description": "Drying zone name or subentry ID."
+        },
+        "load_type": {
+          "name": "Load type",
+          "description": "Optional load thickness multiplier. Defaults to the zone's current selection."
+        },
+        "initial_progress": {
+          "name": "Initial progress",
+          "description": "Starting progress percentage (0-100)."
+        },
+        "label": {
+          "name": "Load label",
+          "description": "Optional short label to distinguish multiple loads in the same zone (e.g. Towels, Dark wash)."
+        },
+        "replace_existing": {
+          "name": "Replace existing loads",
+          "description": "When true, closes existing active loads in that zone before starting the new one."
+        },
+        "entry_id": {
+          "name": "Hub entry ID",
+          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+        }
+      }
+    },
+    "move_drying": {
+      "name": "Move drying",
+      "description": "Move an active drying load to another zone while keeping accumulated progress, delivered units, and start time.",
+      "fields": {
+        "from_zone": {
+          "name": "From zone",
+          "description": "Source drying zone name or subentry ID (optional when session_id is provided)."
+        },
+        "session_id": {
+          "name": "Session ID",
+          "description": "Optional specific load session ID to move. Defaults to the oldest load in from_zone."
+        },
+        "to_zone": {
+          "name": "To zone",
+          "description": "Destination drying zone name or subentry ID."
+        },
+        "entry_id": {
+          "name": "Hub entry ID",
+          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+        }
+      }
+    },
+    "finish_drying": {
+      "name": "Finish drying",
+      "description": "Close an active drying load and optionally apply censoring-safe auto-calibration feedback.",
+      "fields": {
+        "zone": {
+          "name": "Zone",
+          "description": "Drying zone name or subentry ID (optional when session_id is provided)."
+        },
+        "session_id": {
+          "name": "Session ID",
+          "description": "Optional specific load session ID to close. Defaults to the load with the highest progress in zone."
+        },
+        "feedback": {
+          "name": "Dryness feedback",
+          "description": "Optional feedback for censoring-safe calibration. Choose \"Already dry\" when you checked late (never slows the model down)."
+        },
+        "entry_id": {
+          "name": "Hub entry ID",
+          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+        }
+      }
+    },
+    "update_load": {
+      "name": "Update load",
+      "description": "Correct the type or label of an active drying load. Its progress is recalculated for the new type.",
+      "fields": {
+        "zone": {
+          "name": "Zone",
+          "description": "Drying zone name or subentry ID. Enough if the zone has only one load."
+        },
+        "session_id": {
+          "name": "Session ID",
+          "description": "Load session ID to update. Required if the zone has several loads."
+        },
+        "load_type": {
+          "name": "Load type",
+          "description": "The load's actual type."
+        },
+        "label": {
+          "name": "Load label",
+          "description": "New label for the load. Leave the text empty to remove the label."
+        },
+        "entry_id": {
+          "name": "Hub entry ID",
+          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+        }
+      }
+    },
+    "evaluate": {
+      "name": "Evaluate zones",
+      "description": "Refresh forecasts/sensors and return psychrometric metrics, drying estimates, active sessions, and structured advice.",
+      "fields": {
+        "zone": {
+          "name": "Zone",
+          "description": "Optional drying zone name or subentry ID. Leave empty to evaluate all zones of all hubs."
+        },
+        "entry_id": {
+          "name": "Hub entry ID",
+          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+        }
+      }
+    },
+    "apply_recommended_action": {
+      "name": "Apply recommended action",
+      "description": "Execute a recommended climate control action for a drying zone (such as AC dry mode, heating adjustment, fan, dehumidifier, or manual boost).",
+      "fields": {
+        "zone": {
+          "name": "Zone",
+          "description": "Drying zone name or subentry ID."
+        },
+        "action_type": {
+          "name": "Action type",
+          "description": "Optional specific action type to execute. Defaults to the first recommended action."
+        },
+        "entry_id": {
+          "name": "Hub entry ID",
+          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+        }
+      }
+    },
+    "reset_calibration": {
+      "name": "Reset auto-calibration",
+      "description": "Reset the learned automatic calibration factor back to 1.0 for a drying zone.",
+      "fields": {
+        "zone": {
+          "name": "Zone",
+          "description": "Drying zone name or subentry ID."
+        },
+        "entry_id": {
+          "name": "Hub entry ID",
+          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "no_hub": {
+      "message": "No AirDry hub is currently loaded"
+    },
+    "unknown_hub": {
+      "message": "Unknown AirDry entry_id: {entry_id}"
+    },
+    "unknown_zone": {
+      "message": "Unknown AirDry zone: {zone}"
+    },
+    "unknown_session": {
+      "message": "Unknown AirDry session_id: {session_id}"
+    },
+    "session_not_in_zone": {
+      "message": "Session {session_id} is not in zone {zone}"
+    },
+    "no_active_load": {
+      "message": "No active drying session in zone: {zone}"
+    },
+    "several_loads": {
+      "message": "Zone {zone} has several loads, so session_id is required"
+    },
+    "zone_or_session_required": {
+      "message": "Either zone or session_id is required"
+    },
+    "from_zone_or_session_required": {
+      "message": "Either from_zone or session_id is required"
+    },
+    "too_many_loads": {
+      "message": "Maximum concurrent loads ({maximum}) reached for zone {zone}"
+    },
+    "invalid_load_type": {
+      "message": "Invalid load_type: {load_type}"
+    },
+    "no_recommended_action": {
+      "message": "No matching recommended action for zone {zone}"
+    },
+    "unsupported_action": {
+      "message": "Unsupported recommended action: {action}"
     }
   }
 }

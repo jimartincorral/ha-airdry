@@ -15,7 +15,6 @@ from uuid import uuid4
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -101,6 +100,7 @@ from .const import (
     ZONE_TYPE_INDOOR,
     ZONE_TYPE_OUTDOOR,
 )
+from .errors import action_error, input_error
 from .physics import (
     TOTAL_EFFECTIVE_UNITS,
     HourlyForecastPoint,
@@ -1500,16 +1500,31 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         for sub in self._zone_subentries():
             if sub.title.lower() == ref_lower:
                 return sub.subentry_id
-        raise ServiceValidationError(f"Unknown AirDry zone: {zone_ref}")
+        raise input_error("unknown_zone", zone=zone_ref)
 
-    def find_session(self, session_id: str) -> tuple[str, SessionState]:
-        """Locate an active drying session by session_id across all zones."""
+    def find_session(
+        self, session_id: str, zone_ref: str | None = None
+    ) -> tuple[str, SessionState]:
+        """Locate an active drying session, which has to be in the zone if one is given."""
         sid = session_id.strip()
         for zone_id, zone_sessions in self.store.sessions.items():
             for session in zone_sessions:
-                if session.session_id == sid:
-                    return zone_id, session
-        raise ServiceValidationError(f"Unknown AirDry session_id: {session_id}")
+                if session.session_id != sid:
+                    continue
+                if zone_ref is not None and self.resolve_zone_id(zone_ref) != zone_id:
+                    raise input_error(
+                        "session_not_in_zone", session_id=session_id, zone=zone_ref
+                    )
+                return zone_id, session
+        raise input_error("unknown_session", session_id=session_id)
+
+    def _find_sessions(self, zone_ref: str) -> tuple[str, list[SessionState]]:
+        """Return the zone ID and the active drying sessions of a zone that has any."""
+        zone_id = self.resolve_zone_id(zone_ref)
+        sessions = self.store.sessions.get(zone_id)
+        if not sessions:
+            raise input_error("no_active_load", zone=zone_ref)
+        return zone_id, sessions
 
     def _save_now_marker(self) -> None:
         self._last_passive_save = dt_util.utcnow()
@@ -1527,16 +1542,14 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         default_load = str(self._option(CONF_DEFAULT_LOAD_TYPE, LOAD_NORMAL))
         chosen_load = load_type or self.store.load_types.get(resolved_id, default_load)
         if chosen_load not in LOAD_TYPES:
-            raise ServiceValidationError(f"Invalid load_type: {chosen_load}")
+            raise input_error("invalid_load_type", load_type=chosen_load)
 
         existing = list(self.store.sessions.get(resolved_id, []))
         replaced: list[SessionState] = []
         if replace_existing:
             existing, replaced = [], existing
         elif len(existing) >= MAX_SESSIONS_PER_ZONE:
-            raise ServiceValidationError(
-                f"Maximum concurrent loads ({MAX_SESSIONS_PER_ZONE}) reached for zone {zone_id}"
-            )
+            raise input_error("too_many_loads", maximum=MAX_SESSIONS_PER_ZONE, zone=zone_id)
 
         now = dt_util.utcnow()
         init_p = clamp(float(initial_progress), 0.0, 100.0)
@@ -1602,19 +1615,11 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         """Move an active drying load while preserving progress, start time, and units."""
         dst_id = self.resolve_zone_id(to_zone)
         if session_id:
-            src_id, session = self.find_session(session_id)
-            if from_zone is not None and self.resolve_zone_id(from_zone) != src_id:
-                raise ServiceValidationError(
-                    f"Session {session_id} is not in zone {from_zone}"
-                )
+            src_id, session = self.find_session(session_id, from_zone)
         elif from_zone:
-            src_id = self.resolve_zone_id(from_zone)
-            src_list = self.store.sessions.get(src_id, [])
-            if not src_list:
-                raise ServiceValidationError(f"No active drying session in zone: {from_zone}")
-            session = src_list[0]
+            src_id, (session, *_) = self._find_sessions(from_zone)
         else:
-            raise ServiceValidationError("Either from_zone or session_id is required")
+            raise input_error("from_zone_or_session_required")
 
         if src_id == dst_id:
             zone = self.data.zones[dst_id]
@@ -1626,9 +1631,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
         dst_list = list(self.store.sessions.get(dst_id, []))
         if len(dst_list) >= MAX_SESSIONS_PER_ZONE:
-            raise ServiceValidationError(
-                f"Maximum concurrent loads ({MAX_SESSIONS_PER_ZONE}) reached for zone {to_zone}"
-            )
+            raise input_error("too_many_loads", maximum=MAX_SESSIONS_PER_ZONE, zone=to_zone)
 
         src_list = [s for s in self.store.sessions.get(src_id, []) if s.session_id != session.session_id]
         if src_list:
@@ -1668,21 +1671,13 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
     ) -> dict[str, Any]:
         """Correct the type or label of an active load. An empty label removes it."""
         if session_id:
-            resolved_id, session = self.find_session(session_id)
-            if zone_id is not None and self.resolve_zone_id(zone_id) != resolved_id:
-                raise ServiceValidationError(f"Session {session_id} is not in zone {zone_id}")
+            resolved_id, session = self.find_session(session_id, zone_id)
         elif zone_id:
-            resolved_id = self.resolve_zone_id(zone_id)
-            zone_sessions = self.store.sessions.get(resolved_id, [])
-            if not zone_sessions:
-                raise ServiceValidationError(f"No active drying session in zone: {zone_id}")
-            if len(zone_sessions) > 1:
-                raise ServiceValidationError(
-                    f"Zone {zone_id} has several loads, so session_id is required"
-                )
-            session = zone_sessions[0]
+            resolved_id, (session, *others) = self._find_sessions(zone_id)
+            if others:
+                raise input_error("several_loads", zone=zone_id)
         else:
-            raise ServiceValidationError("Either zone or session_id is required")
+            raise input_error("zone_or_session_required")
 
         if load_type is not None:
             self._credit_drying(session, resolved_id, dt_util.utcnow())
@@ -1705,23 +1700,16 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
     ) -> dict[str, Any]:
         """Finish an active drying load and optionally apply censoring-safe calibration."""
         if session_id:
-            resolved_id, session = self.find_session(session_id)
-            if zone_id is not None and self.resolve_zone_id(zone_id) != resolved_id:
-                raise ServiceValidationError(
-                    f"Session {session_id} is not in zone {zone_id}"
-                )
+            resolved_id, session = self.find_session(session_id, zone_id)
         elif zone_id:
-            resolved_id = self.resolve_zone_id(zone_id)
-            zone_list = self.store.sessions.get(resolved_id, [])
-            if not zone_list:
-                raise ServiceValidationError(f"No active drying session in zone: {zone_id}")
+            resolved_id, zone_list = self._find_sessions(zone_id)
             # Pick the load with highest progress (tie-break oldest started_at)
             session = max(
                 zone_list,
                 key=lambda s: (s.progress_pct, -s.started_at.timestamp()),
             )
         else:
-            raise ServiceValidationError("Either zone or session_id is required")
+            raise input_error("zone_or_session_required")
 
         remaining = [
             s for s in self.store.sessions.get(resolved_id, []) if s.session_id != session.session_id
@@ -1813,7 +1801,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
     async def async_set_load_type(self, zone_id: str, load_type: str) -> None:
         """Select the load type for the next load in a zone."""
         if load_type not in LOAD_TYPES:
-            raise ServiceValidationError(f"Invalid load_type: {load_type}")
+            raise input_error("invalid_load_type", load_type=load_type)
         resolved_id = self.resolve_zone_id(zone_id)
         self.store.load_types[resolved_id] = load_type
         await self.store.async_save()
@@ -1842,7 +1830,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 chosen = rec
                 break
         if chosen is None:
-            raise HomeAssistantError(f"No matching recommended action for zone {zone.spec.name}")
+            raise action_error("no_recommended_action", zone=zone.spec.name)
 
         if chosen.action_type == ACTION_MANUAL_BOOST_ON:
             await self.async_set_manual_boost(resolved_id, True)
@@ -1910,7 +1898,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 blocking=True,
             )
         else:
-            raise HomeAssistantError(f"Unsupported recommended action: {chosen.action_type}")
+            raise action_error("unsupported_action", action=chosen.action_type)
 
         await self.async_refresh()
         return {

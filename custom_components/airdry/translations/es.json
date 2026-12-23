@@ -145,6 +145,25 @@
         "partial_sun": "Semisombra",
         "shade": "Sombra"
       }
+    },
+    "feedback": {
+      "options": {
+        "none": "Sin indicar",
+        "just_right": "En su punto",
+        "already_dry": "Ya estaba seca",
+        "still_damp": "Aún húmeda"
+      }
+    },
+    "action_type": {
+      "options": {
+        "ac_dry": "AC en modo deshumidificar",
+        "ac_heat": "AC en modo calor",
+        "fan_on": "Encender ventilador",
+        "dehumidifier_on": "Encender deshumidificador",
+        "heating_up": "Subir calefacción",
+        "heating_off": "Apagar calefacción",
+        "manual_boost_on": "Activar AC / ventilador manual"
+      }
     }
   },
   "entity": {
@@ -247,6 +266,195 @@
       "manual_boost": {
         "name": "AC / ventilador manual"
       }
+    }
+  },
+  "services": {
+    "start_drying": {
+      "name": "Empezar secado",
+      "description": "Empieza a secar una carga en una zona de AirDry. Una zona puede tener varias cargas a la vez.",
+      "fields": {
+        "zone": {
+          "name": "Zona",
+          "description": "Nombre de la zona de secado o ID de la subentrada."
+        },
+        "load_type": {
+          "name": "Tipo de carga",
+          "description": "Grosor de la carga. Si no lo indicas, se usa el seleccionado en la zona."
+        },
+        "initial_progress": {
+          "name": "Progreso inicial",
+          "description": "Porcentaje de secado con el que empieza (0-100)."
+        },
+        "label": {
+          "name": "Etiqueta de la carga",
+          "description": "Etiqueta corta para distinguir varias cargas en la misma zona (p. ej. Toallas, Ropa oscura). Opcional."
+        },
+        "replace_existing": {
+          "name": "Sustituir las cargas existentes",
+          "description": "Cierra las cargas activas de la zona antes de empezar la nueva."
+        },
+        "entry_id": {
+          "name": "ID de entrada del hub",
+          "description": "ID de la entrada de configuración si tienes varios hubs de AirDry. Opcional."
+        }
+      }
+    },
+    "move_drying": {
+      "name": "Mover carga",
+      "description": "Mueve una carga a otra zona. Conserva el progreso, las unidades de secado y la hora de inicio.",
+      "fields": {
+        "from_zone": {
+          "name": "Zona de origen",
+          "description": "Nombre de la zona de origen o ID de la subentrada. No hace falta si indicas el ID de sesión."
+        },
+        "session_id": {
+          "name": "ID de sesión",
+          "description": "Carga que quieres mover. Si no lo indicas, se mueve la más antigua de la zona de origen."
+        },
+        "to_zone": {
+          "name": "Zona de destino",
+          "description": "Nombre de la zona de destino o ID de la subentrada."
+        },
+        "entry_id": {
+          "name": "ID de entrada del hub",
+          "description": "ID de la entrada de configuración si tienes varios hubs de AirDry. Opcional."
+        }
+      }
+    },
+    "finish_drying": {
+      "name": "Terminar secado",
+      "description": "Cierra una carga. Si indicas cómo estaba de seca, AirDry ajusta la calibración de la zona.",
+      "fields": {
+        "zone": {
+          "name": "Zona",
+          "description": "Nombre de la zona de secado o ID de la subentrada. No hace falta si indicas el ID de sesión."
+        },
+        "session_id": {
+          "name": "ID de sesión",
+          "description": "Carga que quieres cerrar. Si no lo indicas, se cierra la más avanzada de la zona."
+        },
+        "feedback": {
+          "name": "Estado al recogerla",
+          "description": "Cómo estaba de seca. Elige «Ya estaba seca» si la revisaste tarde: nunca hace más lento el modelo."
+        },
+        "entry_id": {
+          "name": "ID de entrada del hub",
+          "description": "ID de la entrada de configuración si tienes varios hubs de AirDry. Opcional."
+        }
+      }
+    },
+    "update_load": {
+      "name": "Corregir carga",
+      "description": "Corrige el tipo o la etiqueta de una carga activa. El progreso se recalcula para el nuevo tipo.",
+      "fields": {
+        "zone": {
+          "name": "Zona",
+          "description": "Nombre de la zona de secado o ID de la subentrada. Basta con esto si la zona solo tiene una carga."
+        },
+        "session_id": {
+          "name": "ID de sesión",
+          "description": "Carga que quieres corregir. Obligatorio si la zona tiene varias."
+        },
+        "load_type": {
+          "name": "Tipo de carga",
+          "description": "El tipo real de la carga."
+        },
+        "label": {
+          "name": "Etiqueta de la carga",
+          "description": "Nueva etiqueta. Deja el texto vacío para quitarla."
+        },
+        "entry_id": {
+          "name": "ID de entrada del hub",
+          "description": "ID de la entrada de configuración si tienes varios hubs de AirDry. Opcional."
+        }
+      }
+    },
+    "evaluate": {
+      "name": "Evaluar zonas",
+      "description": "Actualiza la previsión y los sensores, y devuelve mediciones, tiempos de secado, cargas activas y consejos.",
+      "fields": {
+        "zone": {
+          "name": "Zona",
+          "description": "Nombre de la zona de secado o ID de la subentrada. Déjalo vacío para evaluar todas las zonas de todos los hubs."
+        },
+        "entry_id": {
+          "name": "ID de entrada del hub",
+          "description": "ID de la entrada de configuración si tienes varios hubs de AirDry. Opcional."
+        }
+      }
+    },
+    "apply_recommended_action": {
+      "name": "Aplicar acción recomendada",
+      "description": "Ejecuta una acción recomendada para una zona, como el modo deshumidificar del AC, la calefacción, el ventilador, el deshumidificador o el AC / ventilador manual.",
+      "fields": {
+        "zone": {
+          "name": "Zona",
+          "description": "Nombre de la zona de secado o ID de la subentrada."
+        },
+        "action_type": {
+          "name": "Tipo de acción",
+          "description": "Acción que quieres ejecutar. Si no la indicas, se ejecuta la primera recomendada."
+        },
+        "entry_id": {
+          "name": "ID de entrada del hub",
+          "description": "ID de la entrada de configuración si tienes varios hubs de AirDry. Opcional."
+        }
+      }
+    },
+    "reset_calibration": {
+      "name": "Restablecer calibración automática",
+      "description": "Devuelve a 1.0 el factor de calibración aprendido de una zona.",
+      "fields": {
+        "zone": {
+          "name": "Zona",
+          "description": "Nombre de la zona de secado o ID de la subentrada."
+        },
+        "entry_id": {
+          "name": "ID de entrada del hub",
+          "description": "ID de la entrada de configuración si tienes varios hubs de AirDry. Opcional."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "no_hub": {
+      "message": "No hay ningún hub de AirDry cargado"
+    },
+    "unknown_hub": {
+      "message": "entry_id de AirDry desconocido: {entry_id}"
+    },
+    "unknown_zone": {
+      "message": "Zona de AirDry desconocida: {zone}"
+    },
+    "unknown_session": {
+      "message": "session_id de AirDry desconocido: {session_id}"
+    },
+    "session_not_in_zone": {
+      "message": "La sesión {session_id} no está en la zona {zone}"
+    },
+    "no_active_load": {
+      "message": "No hay ninguna carga secándose en la zona: {zone}"
+    },
+    "several_loads": {
+      "message": "La zona {zone} tiene varias cargas, así que hace falta session_id"
+    },
+    "zone_or_session_required": {
+      "message": "Hace falta zone o session_id"
+    },
+    "from_zone_or_session_required": {
+      "message": "Hace falta from_zone o session_id"
+    },
+    "too_many_loads": {
+      "message": "La zona {zone} ya tiene el máximo de cargas a la vez ({maximum})"
+    },
+    "invalid_load_type": {
+      "message": "load_type no válido: {load_type}"
+    },
+    "no_recommended_action": {
+      "message": "No hay ninguna acción recomendada que coincida para la zona {zone}"
+    },
+    "unsupported_action": {
+      "message": "Acción recomendada no compatible: {action}"
     }
   }
 }

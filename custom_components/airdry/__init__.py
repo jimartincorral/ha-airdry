@@ -8,7 +8,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
 from .const import (
@@ -36,6 +36,7 @@ from .const import (
     SERVICE_UPDATE_LOAD,
 )
 from .coordinator import AirDryCoordinator, select_best_zone
+from .errors import action_error, input_error
 from .storage import AirDryStore
 
 PLATFORMS: list[Platform] = [
@@ -127,13 +128,13 @@ def _resolve_coordinator(
 ) -> AirDryCoordinator:
     coordinators = _get_coordinators(hass)
     if not coordinators:
-        raise HomeAssistantError("No AirDry hub is currently loaded")
+        raise action_error("no_hub")
 
     if entry_id:
         for coord in coordinators:
             if coord.entry.entry_id == entry_id:
                 return coord
-        raise ServiceValidationError(f"Unknown AirDry entry_id: {entry_id}")
+        raise input_error("unknown_hub", entry_id=entry_id)
 
     if session_id:
         for coord in coordinators:
@@ -142,7 +143,7 @@ def _resolve_coordinator(
                 return coord
             except ServiceValidationError:
                 continue
-        raise ServiceValidationError(f"Unknown AirDry session_id: {session_id}")
+        raise input_error("unknown_session", session_id=session_id)
 
     if zone_ref:
         for coord in coordinators:
@@ -151,7 +152,7 @@ def _resolve_coordinator(
                 return coord
             except ServiceValidationError:
                 continue
-        raise ServiceValidationError(f"Unknown AirDry zone: {zone_ref}")
+        raise input_error("unknown_zone", zone=zone_ref)
 
     return coordinators[0]
 
