@@ -121,6 +121,7 @@ from .physics import (
     simulate_outdoor_drying,
 )
 from .storage import AirDryStore
+from .units import celsius_to_climate, climate_to_celsius, sensor_value, weather_value
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -388,24 +389,16 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         state = self.hass.states.get(entity_id)
         if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
             return None
-        try:
-            return float(state.state)
-        except (TypeError, ValueError):
-            return None
+        return sensor_value(state)
 
-    def _read_attr_float(self, entity_id: str | None, attr: str) -> float | None:
+    def _read_weather(self, entity_id: str | None, attr: str) -> float | None:
+        """Read a current weather value in the model's metric units."""
         if not entity_id:
             return None
         state = self.hass.states.get(entity_id)
         if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
             return None
-        val = state.attributes.get(attr)
-        if val is None:
-            return None
-        try:
-            return float(val)
-        except (TypeError, ValueError):
-            return None
+        return weather_value(self.hass, state.attributes, state.attributes, attr)
 
     async def _async_fetch_hourly_forecast(
         self, weather_entity: str | None, now: datetime
@@ -439,6 +432,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         if not isinstance(raw_list, list):
             return cached[1] if cached is not None else []
 
+        state = self.hass.states.get(weather_entity)
+        entity_attributes = state.attributes if state else {}
+
         points: list[HourlyForecastPoint] = []
         for row in raw_list[:48]:
             if not isinstance(row, dict):
@@ -447,27 +443,28 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             dt_obj = dt_util.parse_datetime(str(dt_raw)) if dt_raw else None
             if dt_obj is None:
                 continue
-            temp = row.get("temperature")
-            if temp is None:
+            temp_c = weather_value(self.hass, entity_attributes, row, "temperature")
+            if temp_c is None:
                 continue
-            try:
-                temp_f = float(temp)
-            except (TypeError, ValueError):
-                continue
-            rh_raw = row.get("humidity")
-            gust_raw = row.get("wind_gust_speed")
-            uv_raw = row.get("uv_index")
             points.append(
                 HourlyForecastPoint(
                     dt=dt_util.as_utc(dt_obj),
-                    temp_c=temp_f,
-                    rh_pct=float(rh_raw) if rh_raw is not None else None,
-                    wind_kmh=float(row.get("wind_speed") or 0.0),
-                    wind_gust_kmh=float(gust_raw) if gust_raw is not None else None,
-                    uv_index=float(uv_raw) if uv_raw is not None else None,
+                    temp_c=temp_c,
+                    rh_pct=weather_value(self.hass, entity_attributes, row, "humidity"),
+                    wind_kmh=weather_value(self.hass, entity_attributes, row, "wind_speed") or 0.0,
+                    wind_gust_kmh=weather_value(
+                        self.hass, entity_attributes, row, "wind_gust_speed"
+                    ),
+                    uv_index=weather_value(self.hass, entity_attributes, row, "uv_index"),
                     condition=str(row.get("condition") or ""),
-                    precipitation_mm=float(row.get("precipitation") or 0.0),
-                    precipitation_probability=float(row.get("precipitation_probability") or 0.0),
+                    precipitation_mm=weather_value(
+                        self.hass, entity_attributes, row, "precipitation"
+                    )
+                    or 0.0,
+                    precipitation_probability=weather_value(
+                        self.hass, entity_attributes, row, "precipitation_probability"
+                    )
+                    or 0.0,
                 )
             )
         if points:
@@ -553,8 +550,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         local_temp, wait_t = self._read_float_cached(temp_sensor, now)
         temp_c = _first_not_none(
             local_temp,
-            self._read_attr_float(weather_id, "temperature"),
-            self._read_attr_float(fallback_id, "temperature"),
+            self._read_weather(weather_id, "temperature"),
+            self._read_weather(fallback_id, "temperature"),
         )
         if temp_c is None:
             temp_c = forecast[0].temp_c if forecast else 15.0
@@ -563,8 +560,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         local_rh, wait_h = self._read_float_cached(hum_sensor, now)
         rh_pct = _first_not_none(
             local_rh,
-            self._read_attr_float(weather_id, "humidity"),
-            self._read_attr_float(fallback_id, "humidity"),
+            self._read_weather(weather_id, "humidity"),
+            self._read_weather(fallback_id, "humidity"),
         )
         if rh_pct is None:
             rh_pct = (
@@ -574,16 +571,16 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             )
 
         wind_kmh = _first_not_none(
-            self._read_attr_float(weather_id, "wind_speed"),
-            self._read_attr_float(fallback_id, "wind_speed"),
+            self._read_weather(weather_id, "wind_speed"),
+            self._read_weather(fallback_id, "wind_speed"),
             forecast[0].wind_kmh if forecast else 5.0,
         )
         if wind_kmh is None:
             wind_kmh = 5.0
 
         wind_gust_kmh = _first_not_none(
-            self._read_attr_float(weather_id, "wind_gust_speed"),
-            self._read_attr_float(fallback_id, "wind_gust_speed"),
+            self._read_weather(weather_id, "wind_gust_speed"),
+            self._read_weather(fallback_id, "wind_gust_speed"),
             forecast[0].wind_gust_kmh if forecast else None,
             wind_kmh,
         )
@@ -1042,12 +1039,11 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 hst = self.hass.states.get(hid)
                 if hst is None or hst.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
                     continue
-                target = hst.attributes.get("temperature")
-                target_f = float(target) if target is not None else None
-                if heater_target_temp is None and target_f is not None:
-                    heater_target_temp = target_f
+                target_c = climate_to_celsius(self.hass, hst.attributes.get("temperature"))
+                if heater_target_temp is None and target_c is not None:
+                    heater_target_temp = target_c
                 if hst.state in ("heat", "auto") and (
-                    target_f is None or target_f >= temp_val + 0.5
+                    target_c is None or target_c >= temp_val + 0.5
                 ):
                     heater_active = True
 
@@ -1776,7 +1772,10 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 await self.hass.services.async_call(
                     "climate",
                     "set_temperature",
-                    {"entity_id": chosen.entity_id, "temperature": chosen.target_temp},
+                    {
+                        "entity_id": chosen.entity_id,
+                        "temperature": celsius_to_climate(self.hass, chosen.target_temp),
+                    },
                     blocking=True,
                 )
         elif chosen.action_type == ACTION_HEATING_UP and chosen.entity_id:
@@ -1791,7 +1790,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 "set_temperature",
                 {
                     "entity_id": chosen.entity_id,
-                    "temperature": chosen.target_temp or DEFAULT_TARGET_HEATING_TEMP,
+                    "temperature": celsius_to_climate(
+                        self.hass, chosen.target_temp or DEFAULT_TARGET_HEATING_TEMP
+                    ),
                 },
                 blocking=True,
             )
