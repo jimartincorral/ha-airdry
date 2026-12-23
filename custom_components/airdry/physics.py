@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
 from .const import (
     DEFAULT_CALIBRATION_FACTOR,
@@ -587,3 +588,102 @@ def compute_calibration_update(
         return CalibrationUpdateResult(True, "still_damp_slower", cur_r, round(new_f, 3))
 
     return CalibrationUpdateResult(False, "no_feedback", cur_r, cur_r)
+
+
+@dataclass(slots=True)
+class MoveAlternative:
+    """Estimated drying outcome if an active load is moved to another zone right now."""
+
+    zone_id: str
+    zone_name: str
+    zone_type: str
+    time_remaining_hours: float
+    estimated_ready: datetime | None
+    delta_hours: float
+    faster: bool
+    rain_risk: bool
+    exceeds_48h: bool
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "zone_id": self.zone_id,
+            "zone_name": self.zone_name,
+            "zone_type": self.zone_type,
+            "time_remaining_hours": round(self.time_remaining_hours, 1),
+            "estimated_ready": self.estimated_ready.isoformat() if self.estimated_ready else None,
+            "delta_hours": round(self.delta_hours, 1),
+            "faster": self.faster,
+            "rain_risk": self.rain_risk,
+            "exceeds_48h": self.exceeds_48h,
+        }
+
+
+def compute_move_alternative_indoor(
+    *,
+    dst_spec: ZoneSpec,
+    dst_rate_pct_h: float,
+    progress_pct: float,
+    load_type: str,
+    current_remaining_hours: float,
+    now_dt: datetime,
+) -> MoveAlternative:
+    """Estimate remaining time if a partially dried load moves to an indoor zone now."""
+    rem_units = remaining_effective_units(progress_pct) * load_factor_for(load_type)
+    alt_hours_raw = estimate_indoor_hours(rem_units, dst_rate_pct_h)
+    alt_hours = round(alt_hours_raw, 1)
+    delta = round(alt_hours - current_remaining_hours, 1)
+    return MoveAlternative(
+        zone_id=dst_spec.zone_id,
+        zone_name=dst_spec.name,
+        zone_type=dst_spec.zone_type,
+        time_remaining_hours=alt_hours,
+        estimated_ready=now_dt + timedelta(hours=alt_hours_raw),
+        delta_hours=delta,
+        faster=delta <= -0.3,
+        rain_risk=False,
+        exceeds_48h=False,
+    )
+
+
+def compute_move_alternative_outdoor(
+    *,
+    dst_spec: ZoneSpec,
+    dst_current: OutdoorConditions,
+    forecast: list[HourlyForecastPoint],
+    progress_pct: float,
+    load_type: str,
+    current_remaining_hours: float,
+    rain_prob_threshold: float,
+    now_dt: datetime,
+) -> MoveAlternative:
+    """Estimate remaining time if a partially dried load moves to an outdoor zone now."""
+    rem_units = remaining_effective_units(progress_pct) * load_factor_for(load_type)
+    sim = simulate_outdoor_drying(
+        remaining_units_normal=rem_units,
+        current=dst_current,
+        forecast=forecast,
+        zone=dst_spec,
+        rain_prob_threshold=rain_prob_threshold,
+        now_dt=now_dt,
+    )
+    alt_hours = round(sim.hours, 1)
+    rain_soon = (
+        not dst_current.is_raining
+        and sim.first_rain_in_hours is not None
+        and (not sim.completed or sim.first_rain_in_hours < sim.hours)
+    )
+    alt_rain_risk = (
+        dst_current.is_raining or rain_soon
+    ) and dst_spec.zone_type == ZONE_TYPE_OUTDOOR
+    delta = round(alt_hours - current_remaining_hours, 1)
+    return MoveAlternative(
+        zone_id=dst_spec.zone_id,
+        zone_name=dst_spec.name,
+        zone_type=dst_spec.zone_type,
+        time_remaining_hours=alt_hours,
+        estimated_ready=(now_dt + timedelta(hours=sim.hours)) if not sim.exceeds_48h else None,
+        delta_hours=delta,
+        faster=delta <= -0.3,
+        rain_risk=alt_rain_risk,
+        exceeds_48h=sim.exceeds_48h,
+    )

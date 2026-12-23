@@ -300,6 +300,78 @@ class TestOutdoorSimulation(unittest.TestCase):
         self.assertLess(sd_late.new_factor, 1.0)
         self.assertGreaterEqual(sd_late.new_factor, 0.90)
 
+    def test_move_alternatives_indoor_and_outdoor(self) -> None:
+        now = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+        indoor_spec = physics.ZoneSpec(
+            zone_id="z_in",
+            name="Office",
+            zone_type=const.ZONE_TYPE_INDOOR,
+        )
+        indoor_cond = physics.IndoorConditions(temp_c=21.5, rh_pct=50.0, outdoor_ah_gm3=5.5)
+        indoor_rate = physics.compute_indoor_rate(indoor_cond, 1.0)
+
+        alt_in = physics.compute_move_alternative_indoor(
+            dst_spec=indoor_spec,
+            dst_rate_pct_h=indoor_rate,
+            progress_pct=20.0,
+            load_type=const.LOAD_HEAVY,
+            current_remaining_hours=15.0,
+            now_dt=now,
+        )
+        self.assertLess(alt_in.time_remaining_hours, 15.0)
+        self.assertLess(alt_in.delta_hours, -0.3)
+        self.assertTrue(alt_in.faster)
+        self.assertFalse(alt_in.rain_risk)
+        self.assertIsNotNone(alt_in.estimated_ready)
+        in_dict = alt_in.as_dict()
+        for key in (
+            "zone_id",
+            "zone_name",
+            "zone_type",
+            "time_remaining_hours",
+            "estimated_ready",
+            "delta_hours",
+            "faster",
+            "rain_risk",
+            "exceeds_48h",
+        ):
+            self.assertIn(key, in_dict)
+
+        outdoor_spec = physics.ZoneSpec(
+            zone_id="z_out",
+            name="Terrace",
+            zone_type=const.ZONE_TYPE_OUTDOOR,
+            wind_exposure=const.WIND_PARTIAL,
+            sun_exposure=const.SUN_PARTIAL,
+        )
+        rainy_current = physics.OutdoorConditions(
+            temp_c=8.0, rh_pct=90.0, wind_kmh=4.0, is_raining=True
+        )
+        rainy_forecast = [
+            physics.HourlyForecastPoint(
+                dt=now + timedelta(hours=i),
+                temp_c=8.0,
+                rh_pct=90.0,
+                wind_kmh=4.0,
+                precipitation_probability=90.0,
+                condition="rainy",
+            )
+            for i in range(1, 24)
+        ]
+        alt_out = physics.compute_move_alternative_outdoor(
+            dst_spec=outdoor_spec,
+            dst_current=rainy_current,
+            forecast=rainy_forecast,
+            progress_pct=20.0,
+            load_type=const.LOAD_NORMAL,
+            current_remaining_hours=6.0,
+            rain_prob_threshold=40.0,
+            now_dt=now,
+        )
+        self.assertTrue(alt_out.rain_risk)
+        self.assertGreater(alt_out.delta_hours, 0.3)
+        self.assertFalse(alt_out.faster)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -93,6 +93,7 @@ from .physics import (
     TOTAL_EFFECTIVE_UNITS,
     HourlyForecastPoint,
     IndoorConditions,
+    MoveAlternative,
     OutdoorConditions,
     Psychrometrics,
     SessionState,
@@ -102,6 +103,8 @@ from .physics import (
     compute_calibration_update,
     compute_delivered_units_step,
     compute_indoor_rate,
+    compute_move_alternative_indoor,
+    compute_move_alternative_outdoor,
     compute_psychrometrics,
     estimate_indoor_hours,
     load_factor_for,
@@ -136,6 +139,7 @@ class SessionRuntimeData:
     delivered_units: float
     time_remaining_hours: float
     estimated_ready: datetime | None
+    move_alternatives: list[MoveAlternative] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -150,6 +154,7 @@ class SessionRuntimeData:
             "delivered_units": round(self.delivered_units, 1),
             "time_remaining_hours": round(self.time_remaining_hours, 1),
             "estimated_ready": self.estimated_ready.isoformat() if self.estimated_ready else None,
+            "move_alternatives": [alt.as_dict() for alt in self.move_alternatives],
         }
 
 
@@ -542,6 +547,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
         # First pass: evaluate all outdoor zones so indoor advice can compare against them
         outdoor_normal_hours: dict[str, tuple[str, float, bool]] = {}
+        outdoor_sim_inputs: dict[str, tuple[ZoneSpec, OutdoorConditions]] = {}
         outdoor_results: dict[str, ZoneRuntimeData] = {}
 
         for sub in subentries:
@@ -568,6 +574,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 temp_override=sub.data.get(CONF_TEMP_SENSOR),
                 hum_override=sub.data.get(CONF_HUMIDITY_SENSOR),
             )
+            outdoor_sim_inputs[spec.zone_id] = (spec, zone_out)
             psy = compute_psychrometrics(zone_out.temp_c, zone_out.rh_pct)
 
             load_type = self.store.load_types.get(spec.zone_id, default_load)
@@ -825,6 +832,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
         # Second pass: evaluate indoor zones
         all_zones: dict[str, ZoneRuntimeData] = dict(outdoor_results)
+        indoor_rates: dict[str, tuple[ZoneSpec, float, bool]] = {}
 
         for sub in subentries:
             zone_type = str(sub.data.get(CONF_ZONE_TYPE, ZONE_TYPE_INDOOR))
@@ -912,6 +920,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             )
             room_psy = compute_psychrometrics(temp_val, rh_val)
             rate = compute_indoor_rate(indoor_cond, spec.calibration_factor)
+            indoor_rates[spec.zone_id] = (spec, rate, available)
             est_normal = estimate_indoor_hours(TOTAL_EFFECTIVE_UNITS, rate)
 
             load_type = self.store.load_types.get(spec.zone_id, default_load)
@@ -1110,6 +1119,43 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
         for event_name, payload in events_to_fire:
             self.hass.bus.async_fire(event_name, payload)
+
+        # Third pass: compute per-load move alternatives across all other zones
+        for sess_rt in all_session_runtimes:
+            if sess_rt.progress_pct >= 100.0:
+                sess_rt.move_alternatives = []
+                continue
+            alts: list[MoveAlternative] = []
+            for dst_id, (dst_spec, dst_out) in outdoor_sim_inputs.items():
+                if dst_id == sess_rt.zone_id:
+                    continue
+                alts.append(
+                    compute_move_alternative_outdoor(
+                        dst_spec=dst_spec,
+                        dst_current=dst_out,
+                        forecast=forecast,
+                        progress_pct=sess_rt.progress_pct,
+                        load_type=sess_rt.load_type,
+                        current_remaining_hours=sess_rt.time_remaining_hours,
+                        rain_prob_threshold=rain_threshold,
+                        now_dt=now,
+                    )
+                )
+            for dst_id, (dst_spec, dst_rate, dst_avail) in indoor_rates.items():
+                if dst_id == sess_rt.zone_id or not dst_avail:
+                    continue
+                alts.append(
+                    compute_move_alternative_indoor(
+                        dst_spec=dst_spec,
+                        dst_rate_pct_h=dst_rate,
+                        progress_pct=sess_rt.progress_pct,
+                        load_type=sess_rt.load_type,
+                        current_remaining_hours=sess_rt.time_remaining_hours,
+                        now_dt=now,
+                    )
+                )
+            alts.sort(key=lambda a: (a.rain_risk, a.time_remaining_hours))
+            sess_rt.move_alternatives = alts
 
         all_session_runtimes.sort(key=lambda s: s.started_at)
         best_zone = self._select_best_zone(all_zones)
