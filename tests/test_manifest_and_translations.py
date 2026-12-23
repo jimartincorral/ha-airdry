@@ -86,13 +86,18 @@ class TestRepositoryIntegrity(unittest.TestCase):
         self.assertIn("user", subentry_cfg["initiate_flow"])
 
     def test_blueprints_follow_best_practices(self) -> None:
+        # telegram_bot.send_message accepts chat_id since Home Assistant 2026.3
+        min_versions = {
+            "mobile_app_drying_flow.yaml": "2025.6.0",
+            "telegram_drying_flow.yaml": "2026.3.0",
+        }
         bp_files = sorted(BLUEPRINT_DIR.glob("*.yaml"))
-        self.assertEqual(len(bp_files), 2)
+        self.assertEqual({path.name for path in bp_files}, set(min_versions))
         for path in bp_files:
             text = path.read_text(encoding="utf-8")
             self.assertIn("domain: automation", text, path.name)
             self.assertIn("source_url: https://github.com/jimartincorral/ha-airdry/", text, path.name)
-            self.assertIn('min_version: "2025.6.0"', text, path.name)
+            self.assertIn(f'min_version: "{min_versions[path.name]}"', text, path.name)
             self.assertIsNone(re.search(r"\{\{[^}]*!input", text), f"Invalid !input in template: {path.name}")
 
 

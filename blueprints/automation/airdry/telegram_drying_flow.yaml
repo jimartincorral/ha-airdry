@@ -4,13 +4,15 @@ blueprint:
     Manage one or multiple concurrent AirDry loads directly from Telegram using a command
     (default /tender) and inline buttons to pick zone and load type, add extra loads even
     inside the same zone, move loads individually, apply recommended climate actions, and
-    close loads with censoring-safe dryness feedback. Optionally keeps the active status
-    message silently updated on a schedule while laundry is drying.
+    close loads with censoring-safe dryness feedback. All AirDry zones are offered
+    automatically. Optionally asks where the laundry was hung when the washing machine
+    finishes, and keeps the active status message silently updated while laundry is drying.
+    One automation serves every chat your bot allows.
   domain: automation
   author: "@jimartincorral"
   source_url: https://github.com/jimartincorral/ha-airdry/blob/main/blueprints/automation/airdry/telegram_drying_flow.yaml
   homeassistant:
-    min_version: "2025.6.0"
+    min_version: "2026.3.0"
   input:
     telegram:
       name: Telegram bot
@@ -31,18 +33,25 @@ blueprint:
           default: "/tender"
           selector:
             text:
-    zones:
-      name: AirDry zones
-      icon: mdi:tshirt-crew
+    washer:
+      name: Washing machine (optional)
+      icon: mdi:washing-machine
+      collapsed: true
       input:
-        zone_1:
-          name: Zone 1 name
-          description: Exact AirDry zone name or subentry ID (e.g. Terrace).
+        washer_entity:
+          name: Washer state sensor
+          description: Entity whose state changes when a wash cycle finishes. Leave empty to only use the command.
+          default: []
           selector:
-            text:
-        zone_2:
-          name: Zone 2 name
-          description: Exact AirDry zone name or subentry ID (e.g. Laundry room).
+            entity:
+              domain:
+                - sensor
+                - binary_sensor
+                - input_boolean
+        washer_finished_state:
+          name: Finished state
+          description: State value that indicates the wash cycle has completed.
+          default: "finished"
           selector:
             text:
     live_updates:
@@ -103,13 +112,19 @@ trigger_variables:
 variables:
   default_chat_id: !input telegram_chat_id
   cmd_expected: !input command_name
-  z1: !input zone_1
-  z2: !input zone_2
+  washer_done_state: !input washer_finished_state
   send_dry_alert: !input enable_dry_alert
   send_rain_alert: !input enable_rain_alert
+  # The tracker holds "<chat>:<message>:<live or menu>:<timestamp>"
   tracker_valid: >-
     {% set ent = tracker_entity | default('', true) | string %}
-    {{ ent.startswith('input_text.') and states(ent) not in ['unknown', 'unavailable'] }}
+    {{ ent.startswith('input_text.') and states[ent] is not none and states(ent) != 'unavailable' }}
+  tracker_parts: "{{ states(tracker_entity).split(':') if tracker_valid else [] }}"
+  has_tracked_message: "{{ tracker_parts | length >= 2 and tracker_parts[0] | is_number and tracker_parts[1] | is_number }}"
+  # Buttons send "/airdry_<command>_<arguments>"
+  button: "{{ (trigger.event.data.data | default('', true) | string).split('_') if trigger.id == 'callback' else [] }}"
+  command: "{{ button[1] if button | length >= 2 and button[0] == '/airdry' else '' }}"
+  args: "{{ button[2:] }}"
 
 triggers:
   - trigger: event
@@ -118,6 +133,9 @@ triggers:
   - trigger: event
     event_type: telegram_callback
     id: callback
+  - trigger: state
+    entity_id: !input washer_entity
+    id: washer_state
   - trigger: event
     event_type: airdry_estimated_dry
     id: estimated_dry
@@ -144,776 +162,255 @@ triggers:
         false
       {% endif %}
 
+conditions:
+  - or:
+      - "{{ trigger.id == 'cmd' and (trigger.event.data.command | default('', true) | lower | regex_replace('@.*$', '')) in [cmd_expected | lower, '/tender', '/secado', '/ropa', '/airdry'] }}"
+      - "{{ trigger.id == 'callback' and command != '' }}"
+      # Coming back from unavailable or a restart is not a new wash cycle
+      - "{{ trigger.id == 'washer_state' and trigger.to_state is not none and trigger.to_state.state == washer_done_state and trigger.from_state is not none and trigger.from_state.state not in [washer_done_state, 'unavailable', 'unknown'] }}"
+      - "{{ trigger.id == 'estimated_dry' and (send_dry_alert or has_tracked_message) }}"
+      - "{{ trigger.id == 'rain_alert' and send_rain_alert }}"
+      - "{{ trigger.id == 'live_tick' and has_tracked_message }}"
+
 actions:
+  # Alerts are messages of their own
+  - if: "{{ trigger.id == 'rain_alert' }}"
+    then:
+      - action: telegram_bot.send_message
+        data:
+          chat_id: "{{ default_chat_id | int }}"
+          parse_mode: plain_text
+          message: >-
+            🌧️ Rain alert for {{ trigger.event.data.zone_name }}
+            ({{ 'raining now' if trigger.event.data.raining_now else 'forecast ' ~ trigger.event.data.rain_probability ~ '%' }}).
+          inline_keyboard:
+            - - - "✅ Mark dry"
+                - "/airdry_ask_{{ trigger.event.data.session_id }}"
+      - stop: Rain alert sent
+  - if: "{{ trigger.id == 'estimated_dry' and send_dry_alert }}"
+    then:
+      - action: telegram_bot.send_message
+        data:
+          chat_id: "{{ default_chat_id | int }}"
+          parse_mode: plain_text
+          message: "✅ Estimated drying complete in {{ trigger.event.data.zone_name }}."
+          inline_keyboard:
+            - - - "✅ Mark dry"
+                - "/airdry_ask_{{ trigger.event.data.session_id }}"
+              - - "🔄 Refresh"
+                - "/airdry_ref"
+  # Then update the tracked status message, unless someone is using a menu in it
+  - condition: template
+    value_template: >-
+      {{ trigger.id != 'estimated_dry' or (has_tracked_message
+         and (tracker_parts[2] | default('live') != 'menu' or as_timestamp(now()) - tracker_parts[3] | default(0) | int(0) >= 300)) }}
+
+  # From here on: do what the button says, then show one message.
+  # An empty msg_id sends a new message instead of editing one.
+  - variables:
+      is_live_update: "{{ trigger.id in ['live_tick', 'estimated_dry'] }}"
+      chat_id: >-
+        {% if trigger.id == 'callback' %}{{ ((trigger.event.data.message or {}).chat or {}).id | default(default_chat_id, true) | int }}
+        {% elif trigger.id == 'cmd' %}{{ trigger.event.data.chat_id | default(default_chat_id, true) | int }}
+        {% elif is_live_update %}{{ tracker_parts[0] }}
+        {% else %}{{ default_chat_id | int }}{% endif %}
+      msg_id: >-
+        {% if trigger.id == 'callback' %}{{ (trigger.event.data.message or {}).message_id | default('', true) }}
+        {% elif is_live_update %}{{ tracker_parts[1] }}{% endif %}
+      result: null
   - choose:
-      - conditions:
-          - condition: trigger
-            id: cmd
-          - "{{ trigger.platform == 'event' and (trigger.event.data.command | default('', true) | lower | regex_replace('@.*$', '')) in [cmd_expected | lower, '/tender', '/secado', '/ropa', '/airdry'] }}"
+      - conditions: "{{ command == 'start' and args | length == 2 }}"
         sequence:
-          - variables:
-              chat_id: "{{ trigger.event.data.chat_id | default(default_chat_id, true) | int }}"
-          - action: airdry.evaluate
-            response_variable: eval_data
-          - variables:
-              sessions: "{{ eval_data.sessions | default([], true) }}"
-              cmp_lines: >-
-                {% set ns = namespace(lines=[]) %}
-                {% for z in eval_data.zones | default([], true) %}
-                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ' ~ (('~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)') if z.available else 'no data')] %}
-                {% endfor %}
-                {{ ns.lines | join('\n') }}
-          - if:
-              - "{{ sessions | length > 0 }}"
-            then:
-              - variables:
-                  status_text: >-
-                    {% set ns = namespace(lines=['🧺 AirDry — ' ~ (sessions | length) ~ ' active load(s)']) %}
-                    {% set zmap = namespace(by_id={}) %}
-                    {% for z in eval_data.zones | default([], true) %}
-                      {% set zmap.by_id = dict(zmap.by_id, **{z.zone_id: z}) %}
-                    {% endfor %}
-                    {% for s in sessions %}
-                      {% set zone = zmap.by_id.get(s.zone_id, {}) %}
-                      {% set zd = zone if zone.get('available') else {} %}
-                      {% set lbl = (' · ' ~ s.label) if s.label else '' %}
-                      {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
-                      {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
-                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else (('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) if s.time_remaining_hours is not none else 'Waiting for sensor or weather data') %}
-                      {% set move_ns = namespace(lines=[]) %}
-                      {% for alt in s.move_alternatives | default([], true) %}
-                        {% set d = alt.delta_hours | float(0) %}
-                        {% set diff = (' (' ~ (d | round(1)) ~ 'h)') if d <= -0.3 else ((' (+' ~ (d | round(1)) ~ 'h)') if d >= 0.3 else '') %}
-                        {% set alt_r = (' · ready ~' ~ as_local(as_datetime(alt.estimated_ready)).strftime('%H:%M')) if alt.estimated_ready else '' %}
-                        {% set alt_b = (' · ⚡ w/ fan/AC: ~' ~ alt.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(alt.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (alt.time_remaining_boost_hours and alt.estimated_ready_boost) else '' %}
-                        {% if alt.best_move_timing | default('not_needed') == 'later' and alt.best_move_at %}
-                          {% set bm_at = as_local(as_datetime(alt.best_move_at)).strftime('%H:%M') %}
-                          {% set bm_r = (' · ready ~' ~ as_local(as_datetime(alt.best_move_estimated_ready)).strftime('%H:%M')) if alt.best_move_estimated_ready else '' %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_b, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
-                        {% elif alt.best_move_timing | default('not_needed') == 'now' %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b] %}
-                        {% else %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b ~ (' 🌧️' if alt.rain_risk else '')] %}
-                        {% endif %}
-                      {% endfor %}
-                      {% set move_block = ('\n' ~ (move_ns.lines | join('\n'))) if move_ns.lines else '' %}
-                      {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · ' ~ rem_txt ~ '\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' ')) ~ move_block] %}
-                    {% endfor %}
-                    {% set ns.lines = ns.lines + ['\nUpdated: ' ~ now().strftime('%H:%M:%S')] %}
-                    {{ ns.lines | join('\n') }}
-                  kb: >-
-                    {% set ns = namespace(rows=[]) %}
-                    {% for s in sessions[:4] %}
-                      {% set other_key = 'z2' if s.zone_name | lower == z1 | lower else 'z1' %}
-                      {% set ns.rows = ns.rows + [[['↪️ Move #' ~ loop.index, '/airdry_mv_' ~ other_key ~ '_' ~ s.session_id], ['✅ Dry #' ~ loop.index, '/airdry_ask_' ~ s.session_id]]] %}
-                    {% endfor %}
-                    {% set rec_ns = namespace(found=false, zid='', rtype='') %}
-                    {% for z in eval_data.zones | default([], true) %}
-                      {% if not rec_ns.found and z.session_active and (z.recommended_actions | default([], true) | length > 0) %}
-                        {% set rec_ns.found = true %}
-                        {% set rec_ns.zid = z.zone_id %}
-                        {% set rec_ns.rtype = z.recommended_actions[0].action_type %}
-                      {% endif %}
-                    {% endfor %}
-                    {% if rec_ns.found %}
-                      {% set ns.rows = ns.rows + [[['⚡ Apply: ' ~ (rec_ns.rtype | replace('_', ' ')), '/airdry_apply_' ~ rec_ns.zid]]] %}
-                    {% endif %}
-                    {% set ns.rows = ns.rows + [[['➕ Add load', '/airdry_add'], ['🔄 Refresh', '/airdry_ref']]] %}
-                    {{ ns.rows }}
-              - action: telegram_bot.send_message
-                response_variable: sent_msg
-                data:
-                  chat_id: "{{ chat_id }}"
-                  parse_mode: plain_text
-                  message: "{{ status_text }}"
-                  inline_keyboard: "{{ kb }}"
-              - variables:
-                  sent_msg_id: "{{ (sent_msg.chats[0].message_id if (sent_msg is defined and sent_msg is mapping and sent_msg.chats is defined and sent_msg.chats | length > 0) else (sent_msg.message_id if (sent_msg is defined and sent_msg is mapping and sent_msg.message_id is defined) else '')) | string | trim }}"
-              - if:
-                  - "{{ tracker_valid and sent_msg_id != '' }}"
-                then:
-                  - action: input_text.set_value
-                    target:
-                      entity_id: "{{ tracker_entity }}"
-                    data:
-                      value: "{{ chat_id }}:{{ sent_msg_id }}:live:{{ as_timestamp(now()) | int }}"
-            else:
-              - action: telegram_bot.send_message
-                data:
-                  chat_id: "{{ chat_id }}"
-                  parse_mode: plain_text
-                  message: "👕 Where did you hang the laundry?\n\n{{ cmp_lines }}"
-                  inline_keyboard:
-                    - - - "{{ z1 }}"
-                        - "/airdry_pick_z1"
-                      - - "{{ z2 }}"
-                        - "/airdry_pick_z2"
-
-      - conditions:
-          - condition: trigger
-            id: callback
-          - "{{ trigger.platform == 'event' and trigger.event.data.data == '/airdry_add' }}"
-        sequence:
-          - variables:
-              cb_id: "{{ trigger.event.data.id }}"
-              msg_id: "{{ trigger.event.data.message.message_id }}"
-              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
-          - if:
-              - "{{ tracker_valid }}"
-              - "{% set raw = states(tracker_entity) %}{{ raw.startswith(chat_id ~ ':' ~ msg_id ~ ':') or raw == (chat_id ~ ':' ~ msg_id) }}"
-            then:
-              - action: input_text.set_value
-                target:
-                  entity_id: "{{ tracker_entity }}"
-                data:
-                  value: "{{ chat_id }}:{{ msg_id }}:menu:{{ as_timestamp(now()) | int }}"
-          - action: airdry.evaluate
-            response_variable: eval_data
-          - variables:
-              cmp_lines: >-
-                {% set ns = namespace(lines=[]) %}
-                {% for z in eval_data.zones | default([], true) %}
-                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ' ~ (('~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)') if z.available else 'no data')] %}
-                {% endfor %}
-                {{ ns.lines | join('\n') }}
-          - action: telegram_bot.answer_callback_query
-            data:
-              callback_query_id: "{{ cb_id }}"
-              message: "Add another load"
-          - action: telegram_bot.edit_message
+          - action: airdry.start_drying
             continue_on_error: true
             data:
-              chat_id: "{{ chat_id }}"
-              message_id: "{{ msg_id }}"
-              parse_mode: plain_text
-              message: "➕ Add another load — pick zone:\n\n{{ cmp_lines }}"
-              inline_keyboard:
-                - - - "{{ z1 }}"
-                    - "/airdry_pick_z1"
-                  - - "{{ z2 }}"
-                    - "/airdry_pick_z2"
-                - - - "⬅️ Back"
-                    - "/airdry_ref"
-
-      - conditions:
-          - condition: trigger
-            id: callback
-          - "{{ trigger.platform == 'event' and trigger.event.data.data in ['/airdry_pick_z1', '/airdry_pick_z2'] }}"
+              zone: "{{ args[0] }}"
+              load_type: "{{ args[1] }}"
+            response_variable: result
+      - conditions: "{{ command == 'mv' and args | length == 2 }}"
         sequence:
-          - variables:
-              cb_id: "{{ trigger.event.data.id }}"
-              msg_id: "{{ trigger.event.data.message.message_id }}"
-              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
-              zkey: "{{ 'z1' if trigger.event.data.data == '/airdry_pick_z1' else 'z2' }}"
-              zname: "{{ z1 if trigger.event.data.data == '/airdry_pick_z1' else z2 }}"
-          - if:
-              - "{{ tracker_valid }}"
-              - "{% set raw = states(tracker_entity) %}{{ raw.startswith(chat_id ~ ':' ~ msg_id ~ ':') or raw == (chat_id ~ ':' ~ msg_id) }}"
-            then:
-              - action: input_text.set_value
-                target:
-                  entity_id: "{{ tracker_entity }}"
-                data:
-                  value: "{{ chat_id }}:{{ msg_id }}:menu:{{ as_timestamp(now()) | int }}"
-          - action: telegram_bot.answer_callback_query
-            data:
-              callback_query_id: "{{ cb_id }}"
-              message: "Zone: {{ zname }}"
-          - action: telegram_bot.edit_message
+          - action: airdry.move_drying
             continue_on_error: true
             data:
-              chat_id: "{{ chat_id }}"
-              message_id: "{{ msg_id }}"
-              parse_mode: plain_text
-              message: "Zone: {{ zname }}\nSelect load type:"
-              inline_keyboard:
-                - - - "Light"
-                    - "/airdry_start_{{ zkey }}_light"
-                  - - "Normal"
-                    - "/airdry_start_{{ zkey }}_normal"
-                  - - "Heavy"
-                    - "/airdry_start_{{ zkey }}_heavy"
-
-      - conditions:
-          - condition: trigger
-            id: callback
-          - "{{ trigger.platform == 'event' and (trigger.event.data.data.startswith('/airdry_start_') or trigger.event.data.data == '/airdry_ref' or trigger.event.data.data.startswith('/airdry_refresh_') or trigger.event.data.data.startswith('/airdry_mv_') or trigger.event.data.data.startswith('/airdry_move_') or trigger.event.data.data.startswith('/airdry_apply_')) }}"
+              session_id: "{{ args[0] }}"
+              to_zone: "{{ args[1] }}"
+            response_variable: result
+      - conditions: "{{ command == 'apply' and args | length >= 2 }}"
         sequence:
-          - variables:
-              cb_id: "{{ trigger.event.data.id }}"
-              msg_id: "{{ trigger.event.data.message.message_id }}"
-              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
-              cb_data: "{{ trigger.event.data.data }}"
-          - choose:
-              - conditions:
-                  - "{{ cb_data.startswith('/airdry_start_') }}"
-                sequence:
-                  - variables:
-                      parts: "{{ cb_data.split('_') }}"
-                      zname: "{{ z1 if parts[2] == 'z1' else z2 }}"
-                      load_choice: "{{ parts[3] }}"
-                  - action: airdry.start_drying
-                    data:
-                      zone: "{{ zname }}"
-                      load_type: "{{ load_choice }}"
-                  - action: telegram_bot.answer_callback_query
-                    data:
-                      callback_query_id: "{{ cb_id }}"
-                      message: "Load started in {{ zname }}"
-              - conditions:
-                  - "{{ cb_data.startswith('/airdry_mv_') }}"
-                sequence:
-                  - variables:
-                      payload: "{{ cb_data | replace('/airdry_mv_', '') }}"
-                      dst_key: "{{ payload[:2] }}"
-                      sid: "{{ payload[3:] }}"
-                      dst_name: "{{ z1 if dst_key == 'z1' else z2 }}"
-                  - action: airdry.move_drying
-                    continue_on_error: true
-                    data:
-                      session_id: "{{ sid }}"
-                      to_zone: "{{ dst_name }}"
-                  - action: telegram_bot.answer_callback_query
-                    data:
-                      callback_query_id: "{{ cb_id }}"
-                      message: "Moved to {{ dst_name }}"
-              - conditions:
-                  - "{{ cb_data.startswith('/airdry_move_') }}"
-                sequence:
-                  - variables:
-                      payload: "{{ cb_data | replace('/airdry_move_', '') }}"
-                      dst_key: "{{ payload[:2] }}"
-                      src_zid: "{{ payload[3:] }}"
-                      dst_name: "{{ z1 if dst_key == 'z1' else z2 }}"
-                  - action: airdry.move_drying
-                    continue_on_error: true
-                    data:
-                      from_zone: "{{ src_zid }}"
-                      to_zone: "{{ dst_name }}"
-                  - action: telegram_bot.answer_callback_query
-                    data:
-                      callback_query_id: "{{ cb_id }}"
-                      message: "Moved to {{ dst_name }}"
-              - conditions:
-                  - "{{ cb_data.startswith('/airdry_apply_') }}"
-                sequence:
-                  - variables:
-                      zid: "{{ cb_data | replace('/airdry_apply_', '') }}"
-                  - action: airdry.apply_recommended_action
-                    continue_on_error: true
-                    data:
-                      zone: "{{ zid }}"
-                  - action: telegram_bot.answer_callback_query
-                    data:
-                      callback_query_id: "{{ cb_id }}"
-                      message: "Action applied"
-            default:
-              - action: telegram_bot.answer_callback_query
-                data:
-                  callback_query_id: "{{ cb_id }}"
-                  message: "Updated"
-          - action: airdry.evaluate
-            response_variable: eval_data
-          - variables:
-              sessions: "{{ eval_data.sessions | default([], true) }}"
-              cmp_lines: >-
-                {% set ns = namespace(lines=[]) %}
-                {% for z in eval_data.zones | default([], true) %}
-                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ' ~ (('~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)') if z.available else 'no data')] %}
-                {% endfor %}
-                {{ ns.lines | join('\n') }}
-          - if:
-              - "{{ sessions | length > 0 }}"
-            then:
-              - variables:
-                  status_text: >-
-                    {% set ns = namespace(lines=['🧺 AirDry — ' ~ (sessions | length) ~ ' active load(s)']) %}
-                    {% set zmap = namespace(by_id={}) %}
-                    {% for z in eval_data.zones | default([], true) %}
-                      {% set zmap.by_id = dict(zmap.by_id, **{z.zone_id: z}) %}
-                    {% endfor %}
-                    {% for s in sessions %}
-                      {% set zone = zmap.by_id.get(s.zone_id, {}) %}
-                      {% set zd = zone if zone.get('available') else {} %}
-                      {% set lbl = (' · ' ~ s.label) if s.label else '' %}
-                      {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
-                      {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
-                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else (('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) if s.time_remaining_hours is not none else 'Waiting for sensor or weather data') %}
-                      {% set move_ns = namespace(lines=[]) %}
-                      {% for alt in s.move_alternatives | default([], true) %}
-                        {% set d = alt.delta_hours | float(0) %}
-                        {% set diff = (' (' ~ (d | round(1)) ~ 'h)') if d <= -0.3 else ((' (+' ~ (d | round(1)) ~ 'h)') if d >= 0.3 else '') %}
-                        {% set alt_r = (' · ready ~' ~ as_local(as_datetime(alt.estimated_ready)).strftime('%H:%M')) if alt.estimated_ready else '' %}
-                        {% set alt_b = (' · ⚡ w/ fan/AC: ~' ~ alt.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(alt.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (alt.time_remaining_boost_hours and alt.estimated_ready_boost) else '' %}
-                        {% if alt.best_move_timing | default('not_needed') == 'later' and alt.best_move_at %}
-                          {% set bm_at = as_local(as_datetime(alt.best_move_at)).strftime('%H:%M') %}
-                          {% set bm_r = (' · ready ~' ~ as_local(as_datetime(alt.best_move_estimated_ready)).strftime('%H:%M')) if alt.best_move_estimated_ready else '' %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_b, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
-                        {% elif alt.best_move_timing | default('not_needed') == 'now' %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b] %}
-                        {% else %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b ~ (' 🌧️' if alt.rain_risk else '')] %}
-                        {% endif %}
-                      {% endfor %}
-                      {% set move_block = ('\n' ~ (move_ns.lines | join('\n'))) if move_ns.lines else '' %}
-                      {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · ' ~ rem_txt ~ '\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' ')) ~ move_block] %}
-                    {% endfor %}
-                    {% set ns.lines = ns.lines + ['\nUpdated: ' ~ now().strftime('%H:%M:%S')] %}
-                    {{ ns.lines | join('\n') }}
-                  kb: >-
-                    {% set ns = namespace(rows=[]) %}
-                    {% for s in sessions[:4] %}
-                      {% set other_key = 'z2' if s.zone_name | lower == z1 | lower else 'z1' %}
-                      {% set ns.rows = ns.rows + [[['↪️ Move #' ~ loop.index, '/airdry_mv_' ~ other_key ~ '_' ~ s.session_id], ['✅ Dry #' ~ loop.index, '/airdry_ask_' ~ s.session_id]]] %}
-                    {% endfor %}
-                    {% set rec_ns = namespace(found=false, zid='', rtype='') %}
-                    {% for z in eval_data.zones | default([], true) %}
-                      {% if not rec_ns.found and z.session_active and (z.recommended_actions | default([], true) | length > 0) %}
-                        {% set rec_ns.found = true %}
-                        {% set rec_ns.zid = z.zone_id %}
-                        {% set rec_ns.rtype = z.recommended_actions[0].action_type %}
-                      {% endif %}
-                    {% endfor %}
-                    {% if rec_ns.found %}
-                      {% set ns.rows = ns.rows + [[['⚡ Apply: ' ~ (rec_ns.rtype | replace('_', ' ')), '/airdry_apply_' ~ rec_ns.zid]]] %}
-                    {% endif %}
-                    {% set ns.rows = ns.rows + [[['➕ Add load', '/airdry_add'], ['🔄 Refresh', '/airdry_ref']]] %}
-                    {{ ns.rows }}
-              - action: telegram_bot.edit_message
-                continue_on_error: true
-                data:
-                  chat_id: "{{ chat_id }}"
-                  message_id: "{{ msg_id }}"
-                  parse_mode: plain_text
-                  message: "{{ status_text }}"
-                  inline_keyboard: "{{ kb }}"
-              - if:
-                  - "{{ tracker_valid }}"
-                then:
-                  - action: input_text.set_value
-                    target:
-                      entity_id: "{{ tracker_entity }}"
-                    data:
-                      value: "{{ chat_id }}:{{ msg_id }}:live:{{ as_timestamp(now()) | int }}"
-            else:
-              - action: telegram_bot.edit_message
-                continue_on_error: true
-                data:
-                  chat_id: "{{ chat_id }}"
-                  message_id: "{{ msg_id }}"
-                  parse_mode: plain_text
-                  message: "👕 No active loads right now.\n\n{{ cmp_lines }}"
-                  inline_keyboard:
-                    - - - "{{ z1 }}"
-                        - "/airdry_pick_z1"
-                      - - "{{ z2 }}"
-                        - "/airdry_pick_z2"
-              - if:
-                  - "{{ tracker_valid }}"
-                then:
-                  - action: input_text.set_value
-                    target:
-                      entity_id: "{{ tracker_entity }}"
-                    data:
-                      value: ""
-
-      - conditions:
-          - condition: trigger
-            id: callback
-          - "{{ trigger.platform == 'event' and trigger.event.data.data.startswith('/airdry_ask_') }}"
-        sequence:
-          - variables:
-              cb_id: "{{ trigger.event.data.id }}"
-              msg_id: "{{ trigger.event.data.message.message_id }}"
-              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
-              sid: "{{ trigger.event.data.data | replace('/airdry_ask_', '') }}"
-          - if:
-              - "{{ tracker_valid }}"
-              - "{% set raw = states(tracker_entity) %}{{ raw.startswith(chat_id ~ ':' ~ msg_id ~ ':') or raw == (chat_id ~ ':' ~ msg_id) }}"
-            then:
-              - action: input_text.set_value
-                target:
-                  entity_id: "{{ tracker_entity }}"
-                data:
-                  value: "{{ chat_id }}:{{ msg_id }}:menu:{{ as_timestamp(now()) | int }}"
-          - action: telegram_bot.answer_callback_query
-            data:
-              callback_query_id: "{{ cb_id }}"
-              message: "How dry was it?"
-          - action: telegram_bot.edit_message
+          - action: airdry.apply_recommended_action
             continue_on_error: true
             data:
-              chat_id: "{{ chat_id }}"
-              message_id: "{{ msg_id }}"
-              parse_mode: plain_text
-              message: "How was the laundry when you checked? (Helps calibrate safely — picking 'Already dry' never slows estimates down.)"
-              inline_keyboard:
-                - - - "✅ Just right"
-                    - "/airdry_fb_jr_{{ sid }}"
-                  - - "⏰ Already dry"
-                    - "/airdry_fb_ad_{{ sid }}"
-                - - - "💧 Still damp"
-                    - "/airdry_fb_sd_{{ sid }}"
-                  - - "⬅️ Back"
-                    - "/airdry_ref"
-
-      - conditions:
-          - condition: trigger
-            id: callback
-          - "{{ trigger.platform == 'event' and trigger.event.data.data.startswith('/airdry_fb_') }}"
+              zone: "{{ args[0] }}"
+              action_type: "{{ args[1:] | join('_') }}"
+            response_variable: result
+      - conditions: "{{ command == 'fb' and args | length == 2 }}"
         sequence:
-          - variables:
-              cb_id: "{{ trigger.event.data.id }}"
-              msg_id: "{{ trigger.event.data.message.message_id }}"
-              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
-              payload: "{{ trigger.event.data.data | replace('/airdry_fb_', '') }}"
-              fb_code: "{{ payload[:2] }}"
-              sid: "{{ payload[3:] }}"
-              fb_value: "{{ 'just_right' if fb_code == 'jr' else ('already_dry' if fb_code == 'ad' else ('still_damp' if fb_code == 'sd' else 'none')) }}"
           - action: airdry.finish_drying
             continue_on_error: true
             data:
-              session_id: "{{ sid }}"
-              feedback: "{{ fb_value }}"
-            response_variable: done
-          - action: airdry.evaluate
-            response_variable: eval_after
-          - variables:
-              has_more: "{{ (eval_after.active_sessions_count | default(0)) | int > 0 }}"
-              cal_line: >-
-                {{ ('Calibration: ' ~ done.calibration.old_factor ~ ' → ' ~ done.calibration.new_factor) if (done is defined and done is mapping and done.calibration is defined and done.calibration.applied) else '' }}
-              done_msg: >-
-                {{ ('✅ Load collected from ' ~ done.zone_name ~ ' (' ~ done.elapsed_hours ~ 'h, est. ' ~ done.final_progress_pct ~ '%).' ~ ('\n' ~ cal_line if cal_line else '')) if (done is defined and done is mapping and done.zone_name is defined) else 'ℹ️ That load was already closed.' }}
-              kb: "{{ [[['🔄 View active loads', '/airdry_ref']]] if has_more else [] }}"
-          - action: telegram_bot.answer_callback_query
-            data:
-              callback_query_id: "{{ cb_id }}"
-              message: "Finished"
-          - action: telegram_bot.edit_message
-            continue_on_error: true
-            data:
-              chat_id: "{{ chat_id }}"
-              message_id: "{{ msg_id }}"
-              parse_mode: plain_text
-              message: "{{ done_msg }}"
-              inline_keyboard: "{{ kb }}"
-          - if:
-              - "{{ tracker_valid }}"
-            then:
-              - if:
-                  - "{{ has_more }}"
-                then:
-                  - action: input_text.set_value
-                    target:
-                      entity_id: "{{ tracker_entity }}"
-                    data:
-                      value: "{{ chat_id }}:{{ msg_id }}:menu:{{ as_timestamp(now()) | int }}"
-                else:
-                  - action: input_text.set_value
-                    target:
-                      entity_id: "{{ tracker_entity }}"
-                    data:
-                      value: ""
+              session_id: "{{ args[1] }}"
+              feedback: "{{ {'jr': 'just_right', 'ad': 'already_dry', 'sd': 'still_damp'}.get(args[0], 'none') }}"
+            response_variable: result
 
-      - conditions:
-          - condition: trigger
-            id: callback
-          - "{{ trigger.platform == 'event' and trigger.event.data.data == '/airdry_cancel' }}"
-        sequence:
-          - variables:
-              cb_id: "{{ trigger.event.data.id }}"
-              msg_id: "{{ trigger.event.data.message.message_id }}"
-              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
-          - if:
-              - "{{ tracker_valid }}"
-              - "{% set raw = states(tracker_entity) %}{{ raw.startswith(chat_id ~ ':' ~ msg_id ~ ':') or raw == (chat_id ~ ':' ~ msg_id) }}"
-            then:
-              - action: input_text.set_value
-                target:
-                  entity_id: "{{ tracker_entity }}"
-                data:
-                  value: ""
-          - action: telegram_bot.answer_callback_query
-            data:
-              callback_query_id: "{{ cb_id }}"
-              message: "Cancelled"
-          - action: telegram_bot.edit_message
-            continue_on_error: true
-            data:
-              chat_id: "{{ chat_id }}"
-              message_id: "{{ msg_id }}"
-              parse_mode: plain_text
-              message: "🧺 Sin seguimiento de secado."
-              inline_keyboard: []
+  - action: airdry.evaluate
+    response_variable: eval_data
+  - variables:
+      zones: "{{ eval_data.zones }}"
+      loads: "{{ eval_data.sessions }}"
+      # What the button refers to; none if it is from an older message
+      zone: "{{ zones | selectattr('zone_id', 'eq', args[0] | default('')) | first | default(none) }}"
+      load: "{{ loads | selectattr('session_id', 'eq', args[0] | default('')) | first | default(none) }}"
+      view: >-
+        {% if command == 'fb' %}closed
+        {% elif command == 'add' %}add
+        {% elif command == 'pick' and zone %}load_type
+        {% elif command == 'ask' and load %}feedback
+        {% elif command == 'move' and load %}move
+        {% elif trigger.id == 'washer_state' %}washer
+        {% elif loads %}status
+        {% elif is_live_update %}all_collected
+        {% else %}where{% endif %}
+      failed: "{{ command in ['start', 'mv', 'apply'] and result is not mapping }}"
+      zone_lines: >-
+        {% set ns = namespace(lines=[]) %}
+        {% for z in zones %}
+          {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ' ~ (('~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)') if z.available else 'no data')] %}
+        {% endfor %}
+        {{ ns.lines | join('\n') }}
+  - variables:
+      text: >-
+        {% if view == 'status' %}
+          {% set ns = namespace(lines=['🧺 AirDry — ' ~ (loads | length) ~ ' active load(s)']) %}
+          {% set zmap = namespace(by_id={}) %}
+          {% for z in zones %}
+            {% set zmap.by_id = dict(zmap.by_id, **{z.zone_id: z}) %}
+          {% endfor %}
+          {% for s in loads %}
+            {% set zone = zmap.by_id.get(s.zone_id, {}) %}
+            {% set zd = zone if zone.get('available') else {} %}
+            {% set lbl = (' · ' ~ s.label) if s.label else '' %}
+            {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
+            {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
+            {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else (('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) if s.time_remaining_hours is not none else 'Waiting for sensor or weather data') %}
+            {% set move_ns = namespace(lines=[]) %}
+            {% for alt in s.move_alternatives | default([], true) %}
+              {% set d = alt.delta_hours | float(0) %}
+              {% set diff = (' (' ~ (d | round(1)) ~ 'h)') if d <= -0.3 else ((' (+' ~ (d | round(1)) ~ 'h)') if d >= 0.3 else '') %}
+              {% set alt_r = (' · ready ~' ~ as_local(as_datetime(alt.estimated_ready)).strftime('%H:%M')) if alt.estimated_ready else '' %}
+              {% set alt_b = (' · ⚡ w/ fan/AC: ~' ~ alt.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(alt.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (alt.time_remaining_boost_hours and alt.estimated_ready_boost) else '' %}
+              {% if alt.best_move_timing | default('not_needed') == 'later' and alt.best_move_at %}
+                {% set bm_at = as_local(as_datetime(alt.best_move_at)).strftime('%H:%M') %}
+                {% set bm_r = (' · ready ~' ~ as_local(as_datetime(alt.best_move_estimated_ready)).strftime('%H:%M')) if alt.best_move_estimated_ready else '' %}
+                {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_b, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
+              {% elif alt.best_move_timing | default('not_needed') == 'now' %}
+                {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b] %}
+              {% else %}
+                {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b ~ (' 🌧️' if alt.rain_risk else '')] %}
+              {% endif %}
+            {% endfor %}
+            {% set move_block = ('\n' ~ (move_ns.lines | join('\n'))) if move_ns.lines else '' %}
+            {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · ' ~ rem_txt ~ '\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' ')) ~ move_block] %}
+          {% endfor %}
+          {% set ns.lines = ns.lines + ['\nUpdated: ' ~ now().strftime('%H:%M:%S')] %}
+          {{ (ns.lines | join('\n'))[:4000] }}
+        {% elif view == 'washer' %}🧺 Laundry finished! Where did you hang it?{{ '\n\n' ~ zone_lines }}
+        {% elif view == 'where' %}👕 No active loads. Where did you hang the laundry?{{ '\n\n' ~ zone_lines }}
+        {% elif view == 'add' %}➕ Add another load — pick zone:{{ '\n\n' ~ zone_lines }}
+        {% elif view == 'load_type' %}Zone: {{ zone.name ~ '\n' }}Select load type:
+        {% elif view == 'move' %}
+          {% set ns = namespace(lines=['↪️ Move the load in ' ~ load.zone_name ~ ' (' ~ load.load_type ~ ((' · ' ~ load.label) if load.label else '') ~ ') to:', '']) %}
+          {% for alt in load.move_alternatives %}
+            {% set ns.lines = ns.lines + ['• ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h left' ~ (' 🌧️' if alt.rain_risk else '')] %}
+          {% endfor %}
+          {{ ns.lines | join('\n') }}
+        {% elif view == 'feedback' %}How was the laundry when you checked? (Helps calibrate safely — picking 'Already dry' never slows estimates down.)
+        {% elif view == 'closed' and result is mapping %}
+          ✅ Load collected from {{ result.zone_name }} ({{ result.elapsed_hours }}h, est. {{ result.final_progress_pct }}%).
+          {{- ('\nCalibration: ' ~ result.calibration.old_factor ~ ' → ' ~ result.calibration.new_factor) if result.calibration.applied else '' }}
+        {% elif view == 'closed' %}ℹ️ That load was already closed.
+        {% else %}✅ All laundry loads have been collected.{% endif %}
+      keyboard: >-
+        {% set ns = namespace(rows=[]) %}
+        {% if view in ['washer', 'where', 'add', 'move'] %}
+          {% set prefix = ('/airdry_mv_' ~ load.session_id ~ '_') if view == 'move' else '/airdry_pick_' %}
+          {% set choices = zones | rejectattr('zone_id', 'eq', load.zone_id if view == 'move' else '') | list %}
+          {% for pair in choices | batch(2) %}
+            {% set row = namespace(buttons=[]) %}
+            {% for z in pair %}{% set row.buttons = row.buttons + [[z.name, prefix ~ z.zone_id]] %}{% endfor %}
+            {% set ns.rows = ns.rows + [row.buttons] %}
+          {% endfor %}
+          {% if view in ['add', 'move'] %}{% set ns.rows = ns.rows + [[['⬅️ Back', '/airdry_ref']]] %}{% endif %}
+        {% elif view == 'load_type' %}
+          {% set start = '/airdry_start_' ~ zone.zone_id %}
+          {% set ns.rows = [[['Light', start ~ '_light'], ['Normal', start ~ '_normal'], ['Heavy', start ~ '_heavy']], [['⬅️ Back', '/airdry_ref']]] %}
+        {% elif view == 'feedback' %}
+          {% set sid = load.session_id %}
+          {% set ns.rows = [[['✅ Just right', '/airdry_fb_jr_' ~ sid], ['⏰ Already dry', '/airdry_fb_ad_' ~ sid]], [['💧 Still damp', '/airdry_fb_sd_' ~ sid], ['⬅️ Back', '/airdry_ref']]] %}
+        {% elif view == 'closed' and loads %}
+          {% set ns.rows = [[['🔄 View active loads', '/airdry_ref']]] %}
+        {% elif view == 'status' %}
+          {% for s in loads[:4] %}
+            {% set others = zones | rejectattr('zone_id', 'eq', s.zone_id) | list %}
+            {% set move = [['↪️ Move #' ~ loop.index, ('/airdry_mv_' ~ s.session_id ~ '_' ~ others[0].zone_id) if others | length == 1 else '/airdry_move_' ~ s.session_id]] if others else [] %}
+            {% set ns.rows = ns.rows + [move + [['✅ Dry #' ~ loop.index, '/airdry_ask_' ~ s.session_id]]] %}
+          {% endfor %}
+          {% set tip = zones | selectattr('session_active') | selectattr('recommended_actions') | first | default(none) %}
+          {% if tip %}
+            {% set tip_type = tip.recommended_actions[0].action_type %}
+            {% set ns.rows = ns.rows + [[['⚡ Apply: ' ~ (tip_type | replace('_', ' ')), '/airdry_apply_' ~ tip.zone_id ~ '_' ~ tip_type]]] %}
+          {% endif %}
+          {% set ns.rows = ns.rows + [[['➕ Add load', '/airdry_add'], ['🔄 Refresh', '/airdry_ref']]] %}
+        {% endif %}
+        {{ ns.rows }}
 
-      - conditions:
-          - condition: trigger
-            id: callback
-          - "{{ trigger.platform == 'event' and trigger.event.data.data.startswith('/airdry_done_') }}"
-        sequence:
-          - variables:
-              cb_id: "{{ trigger.event.data.id }}"
-              msg_id: "{{ trigger.event.data.message.message_id }}"
-              chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
-              zid: "{{ trigger.event.data.data | replace('/airdry_done_', '') }}"
-          - action: airdry.finish_drying
-            continue_on_error: true
-            data:
-              zone: "{{ zid }}"
-              feedback: "none"
-            response_variable: done
-          - action: airdry.evaluate
-            response_variable: eval_after
-          - if:
-              - "{{ tracker_valid and (eval_after.active_sessions_count | default(0)) | int == 0 }}"
-            then:
-              - action: input_text.set_value
-                target:
-                  entity_id: "{{ tracker_entity }}"
-                data:
-                  value: ""
-          - action: telegram_bot.answer_callback_query
-            data:
-              callback_query_id: "{{ cb_id }}"
-              message: "Finished"
-          - action: telegram_bot.edit_message
-            continue_on_error: true
-            data:
-              chat_id: "{{ chat_id }}"
-              message_id: "{{ msg_id }}"
-              parse_mode: plain_text
-              message: "{{ ('✅ Laundry collected from ' ~ done.zone_name ~ ' (' ~ done.elapsed_hours ~ 'h).') if (done is defined and done is mapping and done.zone_name is defined) else 'ℹ️ That load was already closed.' }}"
-              inline_keyboard: []
+  - if: "{{ trigger.id == 'callback' }}"
+    then:
+      - action: telegram_bot.answer_callback_query
+        continue_on_error: true
+        data:
+          callback_query_id: "{{ trigger.event.data.id }}"
+          show_alert: "{{ failed }}"
+          message: >-
+            {% if command == 'start' %}{{ 'Load started in ' ~ result.name if not failed else "⚠️ Couldn't start the load. The zone may have changed or be full." }}
+            {% elif command == 'mv' %}{{ 'Moved to ' ~ result.name if not failed else "⚠️ Couldn't move the load. It may already be closed." }}
+            {% elif command == 'apply' %}{{ 'Action applied' if not failed else "⚠️ Couldn't apply the action. The advice may have changed, or the device didn't respond." }}
+            {% elif view == 'closed' %}{{ 'Finished' if result is mapping else 'Already closed' }}
+            {% elif view == 'add' %}Add another load
+            {% elif view == 'load_type' %}Zone: {{ zone.name }}
+            {% elif view == 'feedback' %}How dry was it?
+            {% elif view == 'move' %}Where to?
+            {% elif command == 'ref' %}Updated
+            {% else %}That button is out of date{% endif %}
+  - if: "{{ msg_id | string != '' }}"
+    then:
+      - action: telegram_bot.edit_message
+        continue_on_error: true
+        data:
+          chat_id: "{{ chat_id }}"
+          message_id: "{{ msg_id }}"
+          parse_mode: plain_text
+          message: "{{ text }}"
+          inline_keyboard: "{{ keyboard }}"
+    else:
+      - action: telegram_bot.send_message
+        response_variable: sent
+        data:
+          chat_id: "{{ chat_id }}"
+          parse_mode: plain_text
+          message: "{{ text }}"
+          inline_keyboard: "{{ keyboard }}"
+      - variables:
+          msg_id: "{{ sent.chats[0].message_id }}"
 
-      - conditions:
-          - condition: trigger
-            id: live_tick
-          - "{{ tracker_valid }}"
-        sequence:
-          - variables:
-              raw: "{{ states(tracker_entity) }}"
-              parts: "{{ raw.split(':') }}"
-          - if:
-              - "{{ parts | length >= 2 and parts[0] | is_number and parts[1] | is_number }}"
-            then:
-              - variables:
-                  chat_id: "{{ parts[0] | int }}"
-                  msg_id: "{{ parts[1] | int }}"
-              - action: airdry.evaluate
-                response_variable: eval_data
-              - variables:
-                  sessions: "{{ eval_data.sessions | default([], true) }}"
-              - if:
-                  - "{{ sessions | length > 0 }}"
-                then:
-                  - variables:
-                      status_text: >-
-                        {% set ns = namespace(lines=['🧺 AirDry — ' ~ (sessions | length) ~ ' active load(s)']) %}
-                        {% set zmap = namespace(by_id={}) %}
-                        {% for z in eval_data.zones | default([], true) %}
-                          {% set zmap.by_id = dict(zmap.by_id, **{z.zone_id: z}) %}
-                        {% endfor %}
-                        {% for s in sessions %}
-                          {% set zone = zmap.by_id.get(s.zone_id, {}) %}
-                          {% set zd = zone if zone.get('available') else {} %}
-                          {% set lbl = (' · ' ~ s.label) if s.label else '' %}
-                          {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
-                          {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
-                          {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else (('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) if s.time_remaining_hours is not none else 'Waiting for sensor or weather data') %}
-                          {% set move_ns = namespace(lines=[]) %}
-                          {% for alt in s.move_alternatives | default([], true) %}
-                            {% set d = alt.delta_hours | float(0) %}
-                            {% set diff = (' (' ~ (d | round(1)) ~ 'h)') if d <= -0.3 else ((' (+' ~ (d | round(1)) ~ 'h)') if d >= 0.3 else '') %}
-                            {% set alt_r = (' · ready ~' ~ as_local(as_datetime(alt.estimated_ready)).strftime('%H:%M')) if alt.estimated_ready else '' %}
-                            {% set alt_b = (' · ⚡ w/ fan/AC: ~' ~ alt.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(alt.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (alt.time_remaining_boost_hours and alt.estimated_ready_boost) else '' %}
-                            {% if alt.best_move_timing | default('not_needed') == 'later' and alt.best_move_at %}
-                              {% set bm_at = as_local(as_datetime(alt.best_move_at)).strftime('%H:%M') %}
-                              {% set bm_r = (' · ready ~' ~ as_local(as_datetime(alt.best_move_estimated_ready)).strftime('%H:%M')) if alt.best_move_estimated_ready else '' %}
-                              {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_b, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
-                            {% elif alt.best_move_timing | default('not_needed') == 'now' %}
-                              {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b] %}
-                            {% else %}
-                              {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b ~ (' 🌧️' if alt.rain_risk else '')] %}
-                            {% endif %}
-                          {% endfor %}
-                          {% set move_block = ('\n' ~ (move_ns.lines | join('\n'))) if move_ns.lines else '' %}
-                          {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · ' ~ rem_txt ~ '\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' ')) ~ move_block] %}
-                        {% endfor %}
-                        {% set ns.lines = ns.lines + ['\nUpdated: ' ~ now().strftime('%H:%M:%S')] %}
-                        {{ ns.lines | join('\n') }}
-                      kb: >-
-                        {% set ns = namespace(rows=[]) %}
-                        {% for s in sessions[:4] %}
-                          {% set other_key = 'z2' if s.zone_name | lower == z1 | lower else 'z1' %}
-                          {% set ns.rows = ns.rows + [[['↪️ Move #' ~ loop.index, '/airdry_mv_' ~ other_key ~ '_' ~ s.session_id], ['✅ Dry #' ~ loop.index, '/airdry_ask_' ~ s.session_id]]] %}
-                        {% endfor %}
-                        {% set rec_ns = namespace(found=false, zid='', rtype='') %}
-                        {% for z in eval_data.zones | default([], true) %}
-                          {% if not rec_ns.found and z.session_active and (z.recommended_actions | default([], true) | length > 0) %}
-                            {% set rec_ns.found = true %}
-                            {% set rec_ns.zid = z.zone_id %}
-                            {% set rec_ns.rtype = z.recommended_actions[0].action_type %}
-                          {% endif %}
-                        {% endfor %}
-                        {% if rec_ns.found %}
-                          {% set ns.rows = ns.rows + [[['⚡ Apply: ' ~ (rec_ns.rtype | replace('_', ' ')), '/airdry_apply_' ~ rec_ns.zid]]] %}
-                        {% endif %}
-                        {% set ns.rows = ns.rows + [[['➕ Add load', '/airdry_add'], ['🔄 Refresh', '/airdry_ref']]] %}
-                        {{ ns.rows }}
-                  - action: telegram_bot.edit_message
-                    continue_on_error: true
-                    data:
-                      chat_id: "{{ chat_id }}"
-                      message_id: "{{ msg_id }}"
-                      parse_mode: plain_text
-                      message: "{{ status_text }}"
-                      inline_keyboard: "{{ kb }}"
-                  - action: input_text.set_value
-                    target:
-                      entity_id: "{{ tracker_entity }}"
-                    data:
-                      value: "{{ chat_id }}:{{ msg_id }}:live:{{ as_timestamp(now()) | int }}"
-                else:
-                  - action: telegram_bot.edit_message
-                    continue_on_error: true
-                    data:
-                      chat_id: "{{ chat_id }}"
-                      message_id: "{{ msg_id }}"
-                      parse_mode: plain_text
-                      message: "✅ All laundry loads have been collected."
-                      inline_keyboard: []
-                  - action: input_text.set_value
-                    target:
-                      entity_id: "{{ tracker_entity }}"
-                    data:
-                      value: ""
-
-      - conditions:
-          - condition: trigger
-            id: estimated_dry
-          - "{{ trigger.platform == 'event' }}"
-        sequence:
-          - if:
-              - "{{ send_dry_alert }}"
-            then:
-              - action: telegram_bot.send_message
-                data:
-                  chat_id: "{{ default_chat_id | int }}"
-                  parse_mode: plain_text
-                  message: "✅ Estimated drying complete in {{ trigger.event.data.zone_name }}."
-                  inline_keyboard:
-                    - - - "✅ Mark dry"
-                        - "/airdry_ask_{{ trigger.event.data.session_id }}"
-                      - - "🔄 Refresh"
-                        - "/airdry_ref"
-          - if:
-              - "{{ tracker_valid }}"
-            then:
-              - variables:
-                  raw: "{{ states(tracker_entity) }}"
-                  parts: "{{ raw.split(':') }}"
-                  mode: "{{ parts[2] if parts | length >= 3 else 'live' }}"
-                  ts: "{{ parts[3] | int(0) if parts | length >= 4 else 0 }}"
-                  age: "{{ as_timestamp(now()) - ts }}"
-              - if:
-                  - "{{ parts | length >= 2 and parts[0] | is_number and parts[1] | is_number and (mode != 'menu' or age >= 300) }}"
-                then:
-                  - variables:
-                      chat_id: "{{ parts[0] | int }}"
-                      msg_id: "{{ parts[1] | int }}"
-                  - action: airdry.evaluate
-                    response_variable: eval_data
-                  - variables:
-                      sessions: "{{ eval_data.sessions | default([], true) }}"
-                  - if:
-                      - "{{ sessions | length > 0 }}"
-                    then:
-                      - variables:
-                          status_text: >-
-                            {% set ns = namespace(lines=['🧺 AirDry — ' ~ (sessions | length) ~ ' active load(s)']) %}
-                            {% set zmap = namespace(by_id={}) %}
-                            {% for z in eval_data.zones | default([], true) %}
-                              {% set zmap.by_id = dict(zmap.by_id, **{z.zone_id: z}) %}
-                            {% endfor %}
-                            {% for s in sessions %}
-                              {% set zone = zmap.by_id.get(s.zone_id, {}) %}
-                              {% set zd = zone if zone.get('available') else {} %}
-                              {% set lbl = (' · ' ~ s.label) if s.label else '' %}
-                              {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
-                              {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
-                              {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else (('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) if s.time_remaining_hours is not none else 'Waiting for sensor or weather data') %}
-                              {% set move_ns = namespace(lines=[]) %}
-                              {% for alt in s.move_alternatives | default([], true) %}
-                                {% set d = alt.delta_hours | float(0) %}
-                                {% set diff = (' (' ~ (d | round(1)) ~ 'h)') if d <= -0.3 else ((' (+' ~ (d | round(1)) ~ 'h)') if d >= 0.3 else '') %}
-                                {% set alt_r = (' · ready ~' ~ as_local(as_datetime(alt.estimated_ready)).strftime('%H:%M')) if alt.estimated_ready else '' %}
-                                {% set alt_b = (' · ⚡ w/ fan/AC: ~' ~ alt.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(alt.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (alt.time_remaining_boost_hours and alt.estimated_ready_boost) else '' %}
-                                {% if alt.best_move_timing | default('not_needed') == 'later' and alt.best_move_at %}
-                                  {% set bm_at = as_local(as_datetime(alt.best_move_at)).strftime('%H:%M') %}
-                                  {% set bm_r = (' · ready ~' ~ as_local(as_datetime(alt.best_move_estimated_ready)).strftime('%H:%M')) if alt.best_move_estimated_ready else '' %}
-                                  {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_b, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
-                                {% elif alt.best_move_timing | default('not_needed') == 'now' %}
-                                  {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b] %}
-                                {% else %}
-                                  {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b ~ (' 🌧️' if alt.rain_risk else '')] %}
-                                {% endif %}
-                              {% endfor %}
-                              {% set move_block = ('\n' ~ (move_ns.lines | join('\n'))) if move_ns.lines else '' %}
-                              {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · ' ~ rem_txt ~ '\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' ')) ~ move_block] %}
-                            {% endfor %}
-                            {% set ns.lines = ns.lines + ['\nUpdated: ' ~ now().strftime('%H:%M:%S')] %}
-                            {{ ns.lines | join('\n') }}
-                          kb: >-
-                            {% set ns = namespace(rows=[]) %}
-                            {% for s in sessions[:4] %}
-                              {% set other_key = 'z2' if s.zone_name | lower == z1 | lower else 'z1' %}
-                              {% set ns.rows = ns.rows + [[['↪️ Move #' ~ loop.index, '/airdry_mv_' ~ other_key ~ '_' ~ s.session_id], ['✅ Dry #' ~ loop.index, '/airdry_ask_' ~ s.session_id]]] %}
-                            {% endfor %}
-                            {% set rec_ns = namespace(found=false, zid='', rtype='') %}
-                            {% for z in eval_data.zones | default([], true) %}
-                              {% if not rec_ns.found and z.session_active and (z.recommended_actions | default([], true) | length > 0) %}
-                                {% set rec_ns.found = true %}
-                                {% set rec_ns.zid = z.zone_id %}
-                                {% set rec_ns.rtype = z.recommended_actions[0].action_type %}
-                              {% endif %}
-                            {% endfor %}
-                            {% if rec_ns.found %}
-                              {% set ns.rows = ns.rows + [[['⚡ Apply: ' ~ (rec_ns.rtype | replace('_', ' ')), '/airdry_apply_' ~ rec_ns.zid]]] %}
-                            {% endif %}
-                            {% set ns.rows = ns.rows + [[['➕ Add load', '/airdry_add'], ['🔄 Refresh', '/airdry_ref']]] %}
-                            {{ ns.rows }}
-                      - action: telegram_bot.edit_message
-                        continue_on_error: true
-                        data:
-                          chat_id: "{{ chat_id }}"
-                          message_id: "{{ msg_id }}"
-                          parse_mode: plain_text
-                          message: "{{ status_text }}"
-                          inline_keyboard: "{{ kb }}"
-                      - action: input_text.set_value
-                        target:
-                          entity_id: "{{ tracker_entity }}"
-                        data:
-                          value: "{{ chat_id }}:{{ msg_id }}:live:{{ as_timestamp(now()) | int }}"
-                    else:
-                      - action: input_text.set_value
-                        target:
-                          entity_id: "{{ tracker_entity }}"
-                        data:
-                          value: ""
-
-      - conditions:
-          - condition: trigger
-            id: rain_alert
-          - "{{ send_rain_alert and trigger.platform == 'event' }}"
-        sequence:
-          - action: telegram_bot.send_message
+  # Live updates follow the latest status message, and pause while it shows a menu
+  - if: "{{ tracker_valid }}"
+    then:
+      - variables:
+          is_tracked: "{{ has_tracked_message and tracker_parts[0] == chat_id | string and tracker_parts[1] == msg_id | string }}"
+      - if: "{{ view == 'status' or is_tracked }}"
+        then:
+          - action: input_text.set_value
+            target:
+              entity_id: "{{ tracker_entity }}"
             data:
-              chat_id: "{{ default_chat_id | int }}"
-              parse_mode: plain_text
-              message: >-
-                🌧️ Rain alert for {{ trigger.event.data.zone_name }}
-                ({{ 'raining now' if trigger.event.data.raining_now else 'forecast ' ~ trigger.event.data.rain_probability ~ '%' }}).
-              inline_keyboard:
-                - - - "✅ Mark dry"
-                    - "/airdry_ask_{{ trigger.event.data.session_id }}"
+              value: "{{ (chat_id ~ ':' ~ msg_id ~ ':' ~ ('live' if view == 'status' else 'menu') ~ ':' ~ as_timestamp(now()) | int) if loads else '' }}"

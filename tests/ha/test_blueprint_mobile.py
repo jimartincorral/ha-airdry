@@ -1,0 +1,200 @@
+"""Run the Mobile App blueprint as real automations."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from freezegun.api import FrozenDateTimeFactory
+from homeassistant.core import HomeAssistant, ServiceCall
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from .common import (
+    FakeWeather,
+    advance,
+    advance_until_dry,
+    set_room,
+    settle,
+    setup_blueprint,
+    setup_hub,
+    zone,
+)
+
+WASHER = "sensor.washer"
+
+
+class Phone:
+    """A phone that receives notifications and taps their buttons."""
+
+    def __init__(self, hass: HomeAssistant, name: str) -> None:
+        self.hass = hass
+        self.action = f"notify.{name}"
+        self.received: list[dict[str, Any]] = []
+        self.cleared: list[str] = []
+        hass.services.async_register("notify", name, self._async_notify)
+
+    async def _async_notify(self, call: ServiceCall) -> None:
+        if call.data["message"] == "clear_notification":
+            self.cleared.append(call.data["data"]["tag"])
+        else:
+            self.received.append(dict(call.data))
+
+    @property
+    def buttons(self) -> dict[str, str]:
+        """Return the buttons of the latest notification."""
+        actions = self.received[-1].get("data", {}).get("actions", [])
+        return {button["title"]: button["action"] for button in actions}
+
+    async def tap(self, title: str) -> None:
+        """Tap a button of the latest notification."""
+        self.hass.bus.async_fire(
+            "mobile_app_notification_action", {"action": self.buttons[title]}
+        )
+        await settle(self.hass)
+
+
+async def _setup(hass: HomeAssistant, tmp_path: Path, *phones: Phone, **inputs: Any) -> None:
+    hass.states.async_set(WASHER, "running")
+    base = {"washer_entity": WASHER, "zone_1": "Terrace", "zone_2": "Laundry", **inputs}
+    await setup_blueprint(
+        hass,
+        tmp_path,
+        "mobile_app_drying_flow.yaml",
+        *({**base, "notify_action": phone.action} for phone in phones),
+    )
+
+
+async def _set_washer(hass: HomeAssistant, *states: str) -> None:
+    for state in states:
+        hass.states.async_set(WASHER, state)
+        await settle(hass)
+
+
+async def _hub(hass: HomeAssistant, **room: Any) -> MockConfigEntry:
+    return await setup_hub(
+        hass, zone("Terrace", "outdoor"), zone("Laundry", "indoor", **set_room(hass), **room)
+    )
+
+
+async def test_one_tap_starts_one_load_with_two_phones(
+    hass: HomeAssistant, weather: FakeWeather, tmp_path: Path
+) -> None:
+    entry = await _hub(hass)
+    first, second = Phone(hass, "first"), Phone(hass, "second")
+    await _setup(hass, tmp_path, first, second)
+
+    await _set_washer(hass, "finished")
+    assert list(first.buttons) == list(second.buttons) == ["Terrace", "Laundry"]
+
+    await first.tap("Laundry")
+
+    (load,) = entry.runtime_data.data.sessions
+    assert load.zone_name == "Laundry"
+    assert first.received[-1]["title"] == "AirDry: Laundry"
+    assert f"~{load.time_remaining_hours}h" in first.received[-1]["message"]
+    # The other phone gets no reply, and its question goes away
+    assert len(second.received) == 1
+    assert first.cleared == second.cleared == ["airdry_prompt"]
+
+
+async def test_washer_reconnecting_does_not_ask_again(
+    hass: HomeAssistant, weather: FakeWeather, tmp_path: Path
+) -> None:
+    await _hub(hass)
+    phone = Phone(hass, "phone")
+    await _setup(hass, tmp_path, phone)
+
+    await _set_washer(hass, "finished")
+    assert len(phone.received) == 1
+    await _set_washer(hass, "unavailable", "finished", "unknown", "finished")
+    assert len(phone.received) == 1
+    await _set_washer(hass, "running", "finished")
+    assert len(phone.received) == 2
+
+
+async def test_feedback_calibrates_and_clears_notifications(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory, tmp_path: Path
+) -> None:
+    entry = await _hub(hass)
+    first, second = Phone(hass, "first"), Phone(hass, "second")
+    await _setup(hass, tmp_path, first, second)
+    await _set_washer(hass, "finished")
+    await first.tap("Terrace")
+    load_id = entry.runtime_data.data.sessions[0].session_id
+
+    await advance_until_dry(hass, freezer, entry, "Terrace")
+    await settle(hass)
+    assert first.received[-1]["title"] == "✅ Laundry likely dry (Terrace)"
+    assert second.received[-1] | {"data": None} == first.received[-1] | {"data": None}
+
+    await second.tap("✅ Mark dry")
+    assert len(entry.runtime_data.data.sessions) == 1
+    assert list(second.buttons) == ["✅ Just right", "⏰ Already dry", "💧 Still damp"]
+    assert first.received[-1]["title"] == "✅ Laundry likely dry (Terrace)"
+
+    await second.tap("💧 Still damp")
+    assert entry.runtime_data.data.sessions == []
+    assert "Load closed after" in second.received[-1]["message"]
+    assert "Calibration: 1.0 →" in second.received[-1]["message"]
+    assert first.cleared[-1] == second.cleared[-1] == f"airdry_{load_id}"
+
+    # The first phone acts on its old notification
+    await first.tap("✅ Mark dry")
+    await first.tap("✅ Just right")
+    assert first.received[-1]["message"] == "That load was already closed."
+
+
+async def test_failures_are_reported(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory, tmp_path: Path
+) -> None:
+    hass.states.async_set("fan.laundry", "off")
+    entry = await _hub(hass, fan_entities=["fan.laundry"])
+    phone = Phone(hass, "phone")
+    await _setup(hass, tmp_path, phone, zone_1="Balcony")
+
+    await _set_washer(hass, "finished")
+    await phone.tap("Balcony")
+    assert phone.received[-1]["title"] == "⚠️ Load not started"
+    assert "Balcony" in phone.received[-1]["message"]
+
+    await _set_washer(hass, "running", "finished")
+    await phone.tap("Laundry")
+    # Someone turns the fan on first, so the tip no longer applies
+    hass.states.async_set("fan.laundry", "on")
+    await advance(hass, freezer, entry, 10)
+    await settle(hass)
+    await phone.tap("⚡ Apply tip")
+    assert phone.received[-1]["title"] == "⚠️ Tip not applied"
+    assert "fan on" in phone.received[-1]["message"]
+
+
+async def test_zones_without_data(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory, tmp_path: Path
+) -> None:
+    weather.forecast_available = False
+    weather.set_state("unavailable")
+    entry = await _hub(hass)
+    await advance(hass, freezer, entry, 10)
+    await settle(hass)
+    phone = Phone(hass, "phone")
+    await _setup(hass, tmp_path, phone)
+
+    await _set_washer(hass, "finished")
+    assert phone.received[-1]["message"].startswith("Terrace: no data · Laundry: ~")
+    await phone.tap("Terrace")
+    assert phone.received[-1]["message"] == "Load started. Waiting for sensor or weather data."
+
+
+async def test_rain_alert(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory, tmp_path: Path
+) -> None:
+    entry = await _hub(hass)
+    phone = Phone(hass, "phone")
+    await _setup(hass, tmp_path, phone)
+    await entry.runtime_data.async_start_drying("Terrace")
+    weather.set_state("rainy")
+    await advance(hass, freezer, entry, 10)
+    await settle(hass)
+
+    assert phone.received[-1]["title"] == "🌧️ Rain alert: Terrace"
+    assert list(phone.buttons) == ["✅ Mark dry"]
