@@ -335,6 +335,19 @@ def _solar_from_condition(condition: str) -> float:
     return 0.0
 
 
+def upcoming_forecast(
+    forecast: list[HourlyForecastPoint], now_dt: datetime
+) -> list[HourlyForecastPoint]:
+    """Drop forecast points before the one that covers now_dt."""
+    start = 0
+    for i, point in enumerate(forecast):
+        if point.dt <= now_dt:
+            start = i
+    if start == len(forecast) - 1 and forecast[start].dt <= now_dt - timedelta(hours=1):
+        return []
+    return forecast[start:]
+
+
 def _align_forecast_to_now(
     forecast: list[HourlyForecastPoint],
     ref_now: datetime,

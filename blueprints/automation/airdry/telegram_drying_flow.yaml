@@ -160,7 +160,7 @@ actions:
               cmp_lines: >-
                 {% set ns = namespace(lines=[]) %}
                 {% for z in eval_data.zones | default([], true) %}
-                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)'] %}
+                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ' ~ (('~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)') if z.available else 'no data')] %}
                 {% endfor %}
                 {{ ns.lines | join('\n') }}
           - if:
@@ -174,11 +174,12 @@ actions:
                       {% set zmap.by_id = dict(zmap.by_id, **{z.zone_id: z}) %}
                     {% endfor %}
                     {% for s in sessions %}
-                      {% set zd = zmap.by_id.get(s.zone_id, {}) %}
+                      {% set zone = zmap.by_id.get(s.zone_id, {}) %}
+                      {% set zd = zone if zone.get('available') else {} %}
                       {% set lbl = (' · ' ~ s.label) if s.label else '' %}
                       {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
                       {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
-                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) %}
+                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else (('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) if s.time_remaining_hours is not none else 'Waiting for sensor or weather data') %}
                       {% set move_ns = namespace(lines=[]) %}
                       {% for alt in s.move_alternatives | default([], true) %}
                         {% set d = alt.delta_hours | float(0) %}
@@ -272,7 +273,7 @@ actions:
               cmp_lines: >-
                 {% set ns = namespace(lines=[]) %}
                 {% for z in eval_data.zones | default([], true) %}
-                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)'] %}
+                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ' ~ (('~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)') if z.available else 'no data')] %}
                 {% endfor %}
                 {{ ns.lines | join('\n') }}
           - action: telegram_bot.answer_callback_query
@@ -418,7 +419,7 @@ actions:
               cmp_lines: >-
                 {% set ns = namespace(lines=[]) %}
                 {% for z in eval_data.zones | default([], true) %}
-                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)'] %}
+                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ' ~ (('~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)') if z.available else 'no data')] %}
                 {% endfor %}
                 {{ ns.lines | join('\n') }}
           - if:
@@ -432,11 +433,12 @@ actions:
                       {% set zmap.by_id = dict(zmap.by_id, **{z.zone_id: z}) %}
                     {% endfor %}
                     {% for s in sessions %}
-                      {% set zd = zmap.by_id.get(s.zone_id, {}) %}
+                      {% set zone = zmap.by_id.get(s.zone_id, {}) %}
+                      {% set zd = zone if zone.get('available') else {} %}
                       {% set lbl = (' · ' ~ s.label) if s.label else '' %}
                       {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
                       {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
-                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) %}
+                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else (('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) if s.time_remaining_hours is not none else 'Waiting for sensor or weather data') %}
                       {% set move_ns = namespace(lines=[]) %}
                       {% for alt in s.move_alternatives | default([], true) %}
                         {% set d = alt.delta_hours | float(0) %}
@@ -712,11 +714,12 @@ actions:
                           {% set zmap.by_id = dict(zmap.by_id, **{z.zone_id: z}) %}
                         {% endfor %}
                         {% for s in sessions %}
-                          {% set zd = zmap.by_id.get(s.zone_id, {}) %}
+                          {% set zone = zmap.by_id.get(s.zone_id, {}) %}
+                          {% set zd = zone if zone.get('available') else {} %}
                           {% set lbl = (' · ' ~ s.label) if s.label else '' %}
                           {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
                           {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
-                          {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) %}
+                          {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else (('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) if s.time_remaining_hours is not none else 'Waiting for sensor or weather data') %}
                           {% set move_ns = namespace(lines=[]) %}
                           {% for alt in s.move_alternatives | default([], true) %}
                             {% set d = alt.delta_hours | float(0) %}
@@ -833,11 +836,12 @@ actions:
                               {% set zmap.by_id = dict(zmap.by_id, **{z.zone_id: z}) %}
                             {% endfor %}
                             {% for s in sessions %}
-                              {% set zd = zmap.by_id.get(s.zone_id, {}) %}
+                              {% set zone = zmap.by_id.get(s.zone_id, {}) %}
+                              {% set zd = zone if zone.get('available') else {} %}
                               {% set lbl = (' · ' ~ s.label) if s.label else '' %}
                               {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
                               {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
-                              {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) %}
+                              {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else (('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) if s.time_remaining_hours is not none else 'Waiting for sensor or weather data') %}
                               {% set move_ns = namespace(lines=[]) %}
                               {% for alt in s.move_alternatives | default([], true) %}
                                 {% set d = alt.delta_hours | float(0) %}

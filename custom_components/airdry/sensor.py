@@ -81,10 +81,13 @@ class AirDryBestZoneSensor(AirDryHubEntity, SensorEntity):
                     "name": z.spec.name,
                     "zone_type": z.spec.zone_type,
                     "status": z.status,
-                    "estimate_normal_hours": z.estimate_normal_hours,
-                    "estimate_normal_boost_hours": z.estimate_normal_boost_hours,
-                    "rain_risk": z.advice.rain_risk,
-                    "primary_advice": z.advice.primary_code,
+                    "available": z.available,
+                    "estimate_normal_hours": z.estimate_normal_hours if z.available else None,
+                    "estimate_normal_boost_hours": (
+                        z.estimate_normal_boost_hours if z.available else None
+                    ),
+                    "rain_risk": z.advice.rain_risk if z.available else None,
+                    "primary_advice": z.advice.primary_code if z.available else None,
                 }
                 for z in self.coordinator.data.zones.values()
             ],
@@ -283,6 +286,11 @@ class AirDryZonePrimaryAdviceSensor(AirDryZoneEntity, SensorEntity):
         super().__init__(coordinator, zone_id, "primary_advice")
 
     @property
+    def available(self) -> bool:
+        zone = self.zone_data
+        return super().available and zone is not None and zone.available
+
+    @property
     def native_value(self) -> str | None:
         zone = self.zone_data
         return zone.advice.primary_code if zone else None
@@ -305,8 +313,8 @@ class AirDryZonePrimaryAdviceSensor(AirDryZoneEntity, SensorEntity):
             "wet_bulb_c": round(zone.psychrometrics.wet_bulb_c, 1),
             "wet_bulb_depression_c": round(zone.psychrometrics.wet_bulb_depression_c, 1),
             "absolute_humidity_gm3": round(zone.psychrometrics.absolute_humidity_gm3, 1),
-            "outdoor_ah_gm3": round(zone.outdoor_ah_gm3, 1),
-            "delta_ah_gm3": round(zone.delta_ah_gm3, 1),
+            "outdoor_ah_gm3": zone.outdoor_ah_gm3,
+            "delta_ah_gm3": zone.delta_ah_gm3,
             "dew_point_c": round(zone.psychrometrics.dew_point_c, 1),
             "rain_expected_at": (
                 zone.rain_expected_at.isoformat() if zone.rain_expected_at else None

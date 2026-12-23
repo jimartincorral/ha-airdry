@@ -114,7 +114,7 @@ actions:
               summary_lines: >-
                 {% set ns = namespace(lines=[]) %}
                 {% for z in eval_data.zones | default([]) %}
-                  {% set ns.lines = ns.lines + [z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h'] %}
+                  {% set ns.lines = ns.lines + [z.name ~ ': ' ~ (('~' ~ z.estimate_normal_hours ~ 'h') if z.available else 'no data')] %}
                 {% endfor %}
                 {{ ns.lines | join(' · ') }}
               action_buttons: >-
@@ -149,7 +149,7 @@ actions:
           - action: "{{ notify_target }}"
             data:
               title: "AirDry: {{ started.name }}"
-              message: "Estimated ~{{ started.time_remaining_hours }}h · Tip: {{ started.primary_advice | replace('_', ' ') }}"
+              message: "{{ ('Estimated ~' ~ started.time_remaining_hours ~ 'h · Tip: ' ~ (started.primary_advice | replace('_', ' '))) if started.available else 'Load started. Waiting for sensor or weather data.' }}"
               data:
                 tag: "airdry_{{ started.zone_id }}"
                 actions: "{{ btns }}"

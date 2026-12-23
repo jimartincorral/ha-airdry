@@ -59,6 +59,11 @@ class AirDryRainRiskBinarySensor(AirDryZoneEntity, BinarySensorEntity):
         super().__init__(coordinator, zone_id, "rain_risk")
 
     @property
+    def available(self) -> bool:
+        zone = self.zone_data
+        return super().available and zone is not None and zone.available
+
+    @property
     def is_on(self) -> bool:
         zone = self.zone_data
         return bool(zone and zone.advice.rain_risk)
@@ -72,6 +77,11 @@ class AirDryMoldRiskBinarySensor(AirDryZoneEntity, BinarySensorEntity):
 
     def __init__(self, coordinator: AirDryCoordinator, zone_id: str) -> None:
         super().__init__(coordinator, zone_id, "mold_risk")
+
+    @property
+    def available(self) -> bool:
+        zone = self.zone_data
+        return super().available and zone is not None and zone.available
 
     @property
     def is_on(self) -> bool:
