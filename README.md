@@ -10,7 +10,7 @@ Zero external Python dependencies. Configured entirely from the Home Assistant U
 
 - **Multi-load tracking:** start one or multiple independent loads (even inside the **same** zone, e.g., two racks on a terrace), move any load between zones while keeping accumulated progress and delivered effort, and close loads individually.
 - **Physics-based estimates:** Magnus-Tetens saturation vapor pressure, **Stull (2011) wet-bulb depression**, temperature-diffusivity adjustment, **vapor pressure deficit (VPD)**, **absolute humidity (g/m³)**, dew point, and a **two-phase drying curve** (constant-rate `0–70%` plus falling-rate `70–100%`).
-- **48-hour outdoor simulation:** combines your local outdoor sensors (exponential bias correction with a persistent microclimate floor) with cached hourly `weather.get_forecasts`, tuned wind scaling (`v^0.75`), sun exposure, rain gate, wind gust warnings, and sunset checks.
+- **48-hour outdoor simulation:** combines your local outdoor sensors (exponential bias correction with a persistent microclimate floor) with cached hourly `weather.get_forecasts`, tuned wind scaling (`v^0.75`), sun exposure, rain gate, wind gust warnings, and sunset checks. Loads that need longer continue at the average rate of those 48 hours.
 - **Smart indoor advice:** compares **indoor vs. outdoor absolute humidity** (not misleading relative humidity) before advising whether to open or close windows, detects window + radiator waste, warns when heating needs ventilation, flags mold risk, and prioritizes equipment by efficiency (dehumidifier, circulation fan, AC `dry` only when `T >= 21 °C` and `RH >= 60%`, or AC `heat` / heating adjustments).
 - **Device-linked actions:** one-tap `airdry.apply_recommended_action` triggers your linked AC, radiator, fan, dehumidifier, or manual boost switch.
 - **Censoring-safe auto-calibration (v1.1):** per-zone manual speed factor (`0.5–2.0`, default `1.0`) combined with optional finish-time feedback (`just_right`, `already_dry`, `still_damp`). Checking late (`already_dry`) **never** slows the model down. Loads that did more than 20% of their drying in another zone do not change the factor.
@@ -70,15 +70,15 @@ After creating the hub, click **Add drying zone** to add any number of zones:
 | Entity | Type | Description |
 |---|---|---|
 | `sensor.<zone>_status` | `enum` | `idle`, `drying`, `dry`, `rain_alert` (also for dry loads still outside with rain within 6 hours) |
-| `sensor.<zone>_drying_time_estimate` | `duration` (`h`) | Always-live estimate for a fresh normal load. |
+| `sensor.<zone>_drying_time_estimate` | `duration` (`h`) | Always-live estimate for a fresh normal load (`168` at most). |
 | `sensor.<zone>_time_remaining` | `duration` (`h`) | Remaining time for the active session (`unavailable` when idle). |
-| `sensor.<zone>_estimated_ready` | `timestamp` | Estimated finish timestamp while drying. |
+| `sensor.<zone>_estimated_ready` | `timestamp` | Estimated finish timestamp while drying (`unavailable` if the load would need more than a week). |
 | `sensor.<zone>_drying_progress` | `%` | Accumulated drying progress (`0–100%`). |
 | `sensor.<zone>_primary_advice` | `enum` | Prioritized advice code with full `advice_items`, `actionable_suggestions`, VPD, absolute humidity, rain forecast, and wind gusts in attributes. |
 | `binary_sensor.<zone>_drying_active` | `running` | `on` while a session is active. |
 | `binary_sensor.<zone>_rain_risk` | `problem` | Outdoor zones only. |
 | `binary_sensor.<zone>_mold_risk` | `moisture` | Indoor zones only. |
-| `select.<zone>_load_type` | `select` | `light`, `normal`, `heavy`, `delicate`. |
+| `select.<zone>_load_type` | `select` | Type of the next load: `light`, `normal`, `heavy`, `delicate`. Loads already drying keep theirs; use `airdry.update_load` to correct one. |
 | `button.<zone>_start_drying` | `button` | Start a session using the selected load type. |
 | `button.<zone>_mark_dry` | `button` | Close the active session. |
 | `switch.<zone>_manual_boost` | `switch` | Created only if non-integrated AC/fan option is enabled. |
@@ -91,10 +91,11 @@ After creating the hub, click **Add drying zone** to add any number of zones:
 
 ### Actions
 
-- `airdry.start_drying` — start a new load (`zone`, optional `load_type`, `initial_progress`, `label`, `replace_existing`). Supports optional response.
+- `airdry.start_drying` — start a new load (`zone`, optional `load_type`, `initial_progress`, `label`, `replace_existing`). Supports optional response. Replaced loads fire `airdry_session_finished` with `replaced: true`.
 - `airdry.move_drying` — move a load (`to_zone`, plus `session_id` or `from_zone`) keeping progress, delivered units, and start time.
 - `airdry.finish_drying` — close a load (`session_id` or `zone`, optional censoring-safe `feedback`: `none` / `just_right` / `already_dry` / `still_damp`) and return elapsed time, final progress, and calibration result.
-- `airdry.evaluate` — refresh forecasts/sensors and return detailed JSON metrics, active `sessions`, and advice for one or all zones (`SupportsResponse.ONLY`).
+- `airdry.update_load` — correct a load's `load_type` or `label` (`session_id`, or `zone` if it has only one load). Its progress is recalculated for the new type.
+- `airdry.evaluate` — refresh forecasts/sensors and return detailed JSON metrics, active `sessions`, and advice for one or all zones (`SupportsResponse.ONLY`). With several hubs, it covers all of them unless you set `entry_id`; each zone and session has its hub's `entry_id`.
 - `airdry.apply_recommended_action` — run a suggested climate action (`zone`, optional `action_type`).
 - `airdry.reset_calibration` — reset a zone's learned auto-calibration factor back to `1.0`.
 

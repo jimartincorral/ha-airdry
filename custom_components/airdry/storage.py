@@ -43,6 +43,7 @@ def _parse_session(payload: dict[str, Any]) -> SessionState | None:
         load_type=str(payload.get("load_type", LOAD_NORMAL)),
         progress_pct=progress_pct,
         delivered_units=delivered_units,
+        initial_units=max(0.0, float(payload.get("initial_units", 0.0))),
         units_before_move=max(0.0, float(payload.get("units_before_move", 0.0))),
         last_tick_at=dt_util.as_utc(last_tick_at) if last_tick_at else None,
         dry_event_sent=bool(payload.get("dry_event_sent", False)),
@@ -129,6 +130,7 @@ class AirDryStore:
                         "load_type": session.load_type,
                         "progress_pct": round(session.progress_pct, 2),
                         "delivered_units": round(session.delivered_units, 3),
+                        "initial_units": round(session.initial_units, 3),
                         "units_before_move": round(session.units_before_move, 3),
                         "last_tick_at": (
                             session.last_tick_at.isoformat() if session.last_tick_at else None
@@ -148,16 +150,20 @@ class AirDryStore:
         }
         await self._store.async_save(payload)
 
-    def prune_unknown_zones(self, valid_zone_ids: set[str]) -> bool:
-        """Remove entries belonging to deleted zone subentries."""
+    async def async_remove(self) -> None:
+        """Delete the file from disk."""
+        await self._store.async_remove()
+
+    def prune_unknown_zones(self, valid_zone_ids: set[str], boost_zone_ids: set[str]) -> bool:
+        """Remove entries of deleted zones, and boosts of zones without a boost switch."""
         changed = False
-        for store_dict in (
-            self.sessions,
-            self.load_types,
-            self.manual_boosts,
-            self.auto_calibration,
+        for store_dict, valid_ids in (
+            (self.sessions, valid_zone_ids),
+            (self.load_types, valid_zone_ids),
+            (self.manual_boosts, valid_zone_ids & boost_zone_ids),
+            (self.auto_calibration, valid_zone_ids),
         ):
-            stale = [zid for zid in store_dict if zid not in valid_zone_ids]
+            stale = [zid for zid in store_dict if zid not in valid_ids]
             for zid in stale:
                 store_dict.pop(zid, None)
                 changed = True

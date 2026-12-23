@@ -108,6 +108,9 @@
           }
         }
       },
+      "error": {
+        "name_in_use": "Ya hay otra zona con este nombre."
+      },
       "abort": {
         "reconfigure_successful": "Zona de secado actualizada."
       }

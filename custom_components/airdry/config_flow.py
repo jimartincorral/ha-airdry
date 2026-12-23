@@ -9,11 +9,13 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
+    ConfigSubentry,
     ConfigSubentryFlow,
     OptionsFlow,
     SubentryFlowResult,
 )
 from homeassistant.core import callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import selector
 
 from .const import (
@@ -62,6 +64,7 @@ from .const import (
     ZONE_TYPE_INDOOR,
     ZONE_TYPES,
 )
+from .entity import zone_identifier
 
 
 def _hub_schema(include_name: bool = True) -> vol.Schema:
@@ -336,13 +339,32 @@ class AirDryZoneSubentryFlow(ConfigSubentryFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Step 1: choose zone name, type, and optional Home Assistant area."""
-        if user_input is not None:
+        errors: dict[str, str] = {}
+        if user_input is not None and self._name_in_use(user_input[CONF_NAME]):
+            errors[CONF_NAME] = "name_in_use"
+        elif user_input is not None:
             self._base_data = dict(user_input)
             if user_input[CONF_ZONE_TYPE] == ZONE_TYPE_INDOOR:
                 return await self.async_step_indoor()
             return await self.async_step_outdoor()
 
-        return self.async_show_form(step_id="user", data_schema=_zone_base_schema())
+        return self.async_show_form(
+            step_id="user",
+            data_schema=self.add_suggested_values_to_schema(
+                _zone_base_schema(), user_input or {}
+            ),
+            errors=errors,
+        )
+
+    def _name_in_use(self, name: str, own_id: str | None = None) -> bool:
+        """Return whether another zone of the hub has this name.
+
+        Actions accept zone names in any case, so names have to differ by more.
+        """
+        return any(
+            sub.subentry_id != own_id and sub.title.lower() == name.strip().lower()
+            for sub in self._get_entry().subentries.values()
+        )
 
     async def async_step_indoor(
         self, user_input: dict[str, Any] | None = None
@@ -351,12 +373,7 @@ class AirDryZoneSubentryFlow(ConfigSubentryFlow):
         if user_input is not None:
             combined = {**self._base_data, **user_input}
             title = str(combined.pop(CONF_NAME)).strip()
-            unique_id = title.lower().replace(" ", "_")
-            return self.async_create_entry(
-                title=title,
-                data=combined,
-                unique_id=unique_id,
-            )
+            return self.async_create_entry(title=title, data=combined)
 
         return self.async_show_form(step_id="indoor", data_schema=_indoor_schema())
 
@@ -367,12 +384,7 @@ class AirDryZoneSubentryFlow(ConfigSubentryFlow):
         if user_input is not None:
             combined = {**self._base_data, **user_input}
             title = str(combined.pop(CONF_NAME)).strip()
-            unique_id = title.lower().replace(" ", "_")
-            return self.async_create_entry(
-                title=title,
-                data=combined,
-                unique_id=unique_id,
-            )
+            return self.async_create_entry(title=title, data=combined)
 
         return self.async_show_form(step_id="outdoor", data_schema=_outdoor_schema())
 
@@ -383,9 +395,17 @@ class AirDryZoneSubentryFlow(ConfigSubentryFlow):
         subentry = self._get_reconfigure_subentry()
         zone_type = str(subentry.data.get(CONF_ZONE_TYPE, ZONE_TYPE_INDOOR))
 
-        if user_input is not None:
-            title = str(user_input.pop(CONF_NAME, subentry.title)).strip() or subentry.title
+        errors: dict[str, str] = {}
+        if (
+            user_input is not None
+            and user_input[CONF_NAME] != subentry.title
+            and self._name_in_use(user_input[CONF_NAME], subentry.subentry_id)
+        ):
+            errors[CONF_NAME] = "name_in_use"
+        elif user_input is not None:
+            title = str(user_input.pop(CONF_NAME)).strip() or subentry.title
             updated_data = {CONF_ZONE_TYPE: zone_type, **user_input}
+            self._move_device(subentry, updated_data.get(CONF_AREA_ID))
             return self.async_update_and_abort(
                 self._get_entry(),
                 subentry,
@@ -398,8 +418,24 @@ class AirDryZoneSubentryFlow(ConfigSubentryFlow):
             if zone_type == ZONE_TYPE_INDOOR
             else _outdoor_schema(include_meta=True)
         )
-        suggested = {CONF_NAME: subentry.title, **subentry.data}
+        suggested = user_input or {CONF_NAME: subentry.title, **subentry.data}
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=self.add_suggested_values_to_schema(base_schema, suggested),
+            errors=errors,
         )
+
+    @callback
+    def _move_device(self, subentry: ConfigSubentry, area_id: str | None) -> None:
+        """Move the zone's device if its area was changed here.
+
+        Home Assistant only uses the area of an integration for new devices.
+        """
+        if area_id == subentry.data.get(CONF_AREA_ID):
+            return
+        registry = dr.async_get(self.hass)
+        entry_id = self._get_entry().entry_id
+        identifier = zone_identifier(entry_id, subentry.subentry_id)
+        for device in dr.async_entries_for_config_entry(registry, entry_id):
+            if identifier in device.identifiers:
+                registry.async_update_device(device.id, area_id=area_id)
