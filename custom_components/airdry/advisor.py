@@ -360,11 +360,7 @@ def evaluate_outdoor_advice(
     """Evaluate structured advice for an outdoor or covered-outdoor zone."""
     items: list[AdviceItem] = []
     is_covered = zone_type == ZONE_TYPE_OUTDOOR_COVERED
-    rain_soon = (
-        not cond.is_raining
-        and sim.first_rain_in_hours is not None
-        and (not sim.completed or sim.first_rain_in_hours < sim.hours)
-    )
+    rain_soon = not cond.is_raining and sim.rain_expected
     rain_risk = (cond.is_raining or rain_soon) and not is_covered
 
     if cond.is_raining:

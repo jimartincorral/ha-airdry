@@ -265,3 +265,6 @@ MAX_DELTA_MINUTES = 120.0
 DEBOUNCE_SECONDS = 5.0
 STARTUP_SENSOR_GRACE_SECONDS = 90
 SENSOR_HOLD_MINUTES = 15
+DRY_LOAD_RAIN_LOOKAHEAD_HOURS = 6.0  # Warn about rain for dry loads still outside
+RAIN_ALERT_REARM_MINUTES = 60  # Rain-free time before a load can alert again
+MAX_CALIBRATION_SHARE_ELSEWHERE = 0.2  # Of a load's drying, done in other zones

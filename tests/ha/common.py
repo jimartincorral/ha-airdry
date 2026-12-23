@@ -158,7 +158,7 @@ async def advance_until_dry(
 ) -> None:
     """Move time forward until every load in the zone is estimated dry."""
     for _ in range(300):
-        if zone_data(entry, name).progress_pct >= 100.0:
+        if zone_data(entry, name).status == "dry":
             return
         await advance(hass, freezer, entry, 10)
     raise AssertionError(f"{name} never dried")

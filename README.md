@@ -13,7 +13,7 @@ Zero external Python dependencies. Configured entirely from the Home Assistant U
 - **48-hour outdoor simulation:** combines your local outdoor sensors (exponential bias correction with a persistent microclimate floor) with cached hourly `weather.get_forecasts`, tuned wind scaling (`v^0.75`), sun exposure, rain gate, wind gust warnings, and sunset checks.
 - **Smart indoor advice:** compares **indoor vs. outdoor absolute humidity** (not misleading relative humidity) before advising whether to open or close windows, detects window + radiator waste, warns when heating needs ventilation, flags mold risk, and prioritizes equipment by efficiency (dehumidifier, circulation fan, AC `dry` only when `T >= 21 °C` and `RH >= 60%`, or AC `heat` / heating adjustments).
 - **Device-linked actions:** one-tap `airdry.apply_recommended_action` triggers your linked AC, radiator, fan, dehumidifier, or manual boost switch.
-- **Censoring-safe auto-calibration (v1.1):** per-zone manual speed factor (`0.5–2.0`, default `1.0`) combined with optional finish-time feedback (`just_right`, `already_dry`, `still_damp`). Checking late (`already_dry`) **never** slows the model down.
+- **Censoring-safe auto-calibration (v1.1):** per-zone manual speed factor (`0.5–2.0`, default `1.0`) combined with optional finish-time feedback (`just_right`, `already_dry`, `still_damp`). Checking late (`already_dry`) **never** slows the model down. Loads that did more than 20% of their drying in another zone do not change the factor.
 - **Decoupled channels:** ships with optional **Mobile App** and **Telegram** automation blueprints.
 - **Localized:** English (`en`) and Spanish (`es`).
 
@@ -67,7 +67,7 @@ After creating the hub, click **Add drying zone** to add any number of zones:
 
 | Entity | Type | Description |
 |---|---|---|
-| `sensor.<zone>_status` | `enum` | `idle`, `drying`, `dry`, `rain_alert` |
+| `sensor.<zone>_status` | `enum` | `idle`, `drying`, `dry`, `rain_alert` (also for dry loads still outside with rain within 6 hours) |
 | `sensor.<zone>_drying_time_estimate` | `duration` (`h`) | Always-live estimate for a fresh normal load. |
 | `sensor.<zone>_time_remaining` | `duration` (`h`) | Remaining time for the active session (`unavailable` when idle). |
 | `sensor.<zone>_estimated_ready` | `timestamp` | Estimated finish timestamp while drying. |
@@ -100,7 +100,7 @@ After creating the hub, click **Add drying zone** to add any number of zones:
 
 - `airdry_session_started`
 - `airdry_estimated_dry`
-- `airdry_rain_alert`
+- `airdry_rain_alert` — rain now or within 2 hours; can repeat for a load after an hour without that risk
 - `airdry_advice_changed`
 - `airdry_session_finished`
 

@@ -83,6 +83,7 @@ from .const import (
     MIN_CALIBRATION_FACTOR,
     OUTDOOR_ZONE_TYPES,
     PASSIVE_SAVE_INTERVAL_MINUTES,
+    RAIN_ALERT_REARM_MINUTES,
     RAIN_CONDITIONS,
     SENSOR_HOLD_MINUTES,
     STARTUP_SENSOR_GRACE_SECONDS,
@@ -102,16 +103,16 @@ from .physics import (
     IndoorConditions,
     MoveAlternative,
     OutdoorConditions,
+    OutdoorSimulationResult,
     Psychrometrics,
     SessionState,
     WeeklyScheduleBlocks,
     ZoneSpec,
-    advance_progress,
+    advance_session,
     build_indoor_schedule_from_conditions,
     build_outdoor_schedule,
     clamp,
     compute_calibration_update,
-    compute_delivered_units_step,
     compute_indoor_rate,
     compute_move_alternative_indoor,
     compute_move_alternative_outdoor,
@@ -797,7 +798,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             sim_for_attrs = sim_normal
 
             if zone_sessions:
-                longest_sim = None
+                # Rain risk for any load outranks the load that takes longest
+                zone_sim: tuple[OutdoorSimulationResult, AdviceResult] | None = None
                 for session in zone_sessions:
                     if not session.session_id:
                         session.session_id = uuid4().hex[:8]
@@ -810,16 +812,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                         )
                         if delta_min > 0:
                             getting_wet = zone_out.is_raining and zone_type == ZONE_TYPE_OUTDOOR
-                            session.progress_pct = advance_progress(
-                                session.progress_pct,
+                            advance_session(
+                                session,
                                 sim_normal.current_rate_pct_h,
-                                session.load_type,
-                                delta_min,
-                                is_getting_wet=getting_wet,
-                            )
-                            session.delivered_units += compute_delivered_units_step(
-                                sim_normal.current_rate_pct_h,
-                                session.load_type,
                                 delta_min,
                                 is_getting_wet=getting_wet,
                             )
@@ -879,6 +874,19 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                         sim_sess.first_rain_in_hours is not None
                         and sim_sess.first_rain_in_hours <= 2
                     )
+                    if s_advice.rain_risk and rain_imminent:
+                        session.rain_clear_since = None
+                    elif zone_available and session.rain_alert_sent:
+                        # Alert again for later rain, but not for every shower or
+                        # forecast change in the same wet spell
+                        if session.rain_clear_since is None:
+                            session.rain_clear_since = now
+                        elif now - session.rain_clear_since >= timedelta(
+                            minutes=RAIN_ALERT_REARM_MINUTES
+                        ):
+                            session.rain_clear_since = None
+                            session.rain_alert_sent = False
+                            important_dirty = True
                     if (
                         zone_available
                         and s_advice.rain_risk
@@ -942,11 +950,14 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                         available=zone_available,
                     )
                     session_runtimes.append(rt)
-                    if longest_sim is None or sim_sess.hours > longest_sim[0].hours:
-                        longest_sim = (sim_sess, s_advice)
+                    if zone_sim is None or (s_advice.rain_risk, sim_sess.hours) > (
+                        zone_sim[1].rain_risk,
+                        zone_sim[0].hours,
+                    ):
+                        zone_sim = (sim_sess, s_advice)
 
-                assert longest_sim is not None
-                sim_for_attrs, advice = longest_sim
+                assert zone_sim is not None
+                sim_for_attrs, advice = zone_sim
                 all_session_runtimes.extend(session_runtimes)
                 progress_pct = min(s.progress_pct for s in session_runtimes)
                 time_remaining = max(s.time_remaining_hours for s in session_runtimes)
@@ -962,7 +973,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 )
                 if advice.rain_risk and zone_type == ZONE_TYPE_OUTDOOR:
                     status = STATUS_RAIN_ALERT
-                elif all(s.progress_pct >= 100.0 for s in session_runtimes):
+                elif all(s.status == STATUS_DRY for s in session_runtimes):
                     status = STATUS_DRY
                 else:
                     status = STATUS_DRYING
@@ -985,14 +996,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 )
                 status = STATUS_IDLE
 
-            rain_soon_flag = (
-                not zone_out.is_raining
-                and sim_for_attrs.first_rain_in_hours is not None
-                and (
-                    not sim_for_attrs.completed
-                    or sim_for_attrs.first_rain_in_hours < sim_for_attrs.hours
-                )
-            )
+            rain_soon_flag = not zone_out.is_raining and sim_for_attrs.rain_expected
             if zone_available:
                 outdoor_normal_hours[spec.zone_id] = (
                     spec.name,
@@ -1216,17 +1220,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                             MAX_DELTA_MINUTES,
                         )
                         if delta_min > 0:
-                            session.progress_pct = advance_progress(
-                                session.progress_pct,
-                                rate,
-                                session.load_type,
-                                delta_min,
-                            )
-                            session.delivered_units += compute_delivered_units_step(
-                                rate,
-                                session.load_type,
-                                delta_min,
-                            )
+                            advance_session(session, rate, delta_min)
                             store_dirty = True
                     if available or session.last_tick_at is None:
                         session.last_tick_at = now
@@ -1301,7 +1295,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 )
                 status = (
                     STATUS_DRY
-                    if all(s.progress_pct >= 100.0 for s in session_runtimes)
+                    if all(s.status == STATUS_DRY for s in session_runtimes)
                     else STATUS_DRYING
                 )
                 eval_hours = time_remaining
@@ -1667,6 +1661,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             self.store.manual_boosts.pop(src_id, None)
 
         session.rain_alert_sent = False
+        session.rain_clear_since = None
+        session.units_before_move = session.delivered_units
         session.last_tick_at = dt_util.utcnow()
         dst_list.append(session)
         self.store.sessions[dst_id] = dst_list
@@ -1739,6 +1735,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 delivered_units=session.delivered_units,
                 feedback=feedback,
                 elapsed_hours=duration_hours,
+                units_elsewhere=session.units_before_move,
             )
             calibration_summary = {
                 "applied": cal_res.applied,
