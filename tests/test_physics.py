@@ -213,6 +213,93 @@ class TestOutdoorSimulation(unittest.TestCase):
         p_cap = physics.advance_progress(99.0, 20.0, const.LOAD_LIGHT, 240.0)
         self.assertEqual(p_cap, 100.0)
 
+    def test_cold_outdoor_light_breeze_slower_than_warm_indoor(self) -> None:
+        r_outdoor = physics.compute_outdoor_rate(
+            temp_c=9.7,
+            rh_pct=59.5,
+            wind_kmh=5.1,
+            uv_index=0.0,
+            is_raining=False,
+            zone_type=const.ZONE_TYPE_OUTDOOR,
+            wind_exposure=const.WIND_PARTIAL,
+            sun_exposure=const.SUN_PARTIAL,
+        )
+        r_indoor = physics.compute_indoor_rate(
+            physics.IndoorConditions(
+                temp_c=21.1,
+                rh_pct=52.3,
+                outdoor_ah_gm3=5.5,
+                window_open=False,
+            )
+        )
+        self.assertLess(r_outdoor, r_indoor)
+
+    def test_persistent_microclimate_bias_floor(self) -> None:
+        now = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+        # Forecast is 6 °C colder and 20% more humid than local sensor
+        forecast = [
+            physics.HourlyForecastPoint(
+                dt=now + timedelta(hours=h),
+                temp_c=4.0,
+                rh_pct=82.0,
+                wind_kmh=5.0,
+                uv_index=0.0,
+            )
+            for h in range(24)
+        ]
+        zone = physics.ZoneSpec(
+            zone_id="z1",
+            name="Terrace",
+            zone_type=const.ZONE_TYPE_OUTDOOR,
+            wind_exposure=const.WIND_PARTIAL,
+            sun_exposure=const.SUN_PARTIAL,
+        )
+        warm_local = physics.OutdoorConditions(temp_c=10.0, rh_pct=62.0, wind_kmh=5.0, uv_index=0.0)
+        cold_local = physics.OutdoorConditions(temp_c=4.0, rh_pct=82.0, wind_kmh=5.0, uv_index=0.0)
+        sim_warm = physics.simulate_outdoor_drying(
+            physics.TOTAL_EFFECTIVE_UNITS * 1.55, warm_local, forecast, zone, now_dt=now
+        )
+        sim_cold = physics.simulate_outdoor_drying(
+            physics.TOTAL_EFFECTIVE_UNITS * 1.55, cold_local, forecast, zone, now_dt=now
+        )
+        # Persistent bias floor keeps a clear gap well past hour 4
+        self.assertLess(sim_warm.hours, sim_cold.hours - 5.0)
+
+    def test_calibration_feedback_censoring_rules(self) -> None:
+        u = physics.TOTAL_EFFECTIVE_UNITS
+        # No feedback / too short
+        self.assertFalse(
+            physics.compute_calibration_update(1.0, u, const.FEEDBACK_NONE, 5.0).applied
+        )
+        self.assertFalse(
+            physics.compute_calibration_update(1.0, 5.0, const.FEEDBACK_JUST_RIGHT, 0.2).applied
+        )
+        # Just right adjusts both ways within +-12%
+        jr_fast = physics.compute_calibration_update(1.0, u * 0.70, const.FEEDBACK_JUST_RIGHT, 6.0)
+        jr_slow = physics.compute_calibration_update(1.0, u * 1.40, const.FEEDBACK_JUST_RIGHT, 12.0)
+        self.assertTrue(jr_fast.applied)
+        self.assertGreater(jr_fast.new_factor, 1.0)
+        self.assertLessEqual(jr_fast.new_factor, 1.12)
+        self.assertTrue(jr_slow.applied)
+        self.assertLess(jr_slow.new_factor, 1.0)
+        self.assertGreaterEqual(jr_slow.new_factor, 0.88)
+        # Already dry (left-censored): NEVER slows down; only nudges up when ratio < 0.88
+        ad_late = physics.compute_calibration_update(1.0, u * 1.50, const.FEEDBACK_ALREADY_DRY, 16.0)
+        ad_early = physics.compute_calibration_update(1.0, u * 0.65, const.FEEDBACK_ALREADY_DRY, 5.0)
+        self.assertFalse(ad_late.applied)
+        self.assertEqual(ad_late.new_factor, 1.0)
+        self.assertTrue(ad_early.applied)
+        self.assertGreater(ad_early.new_factor, 1.0)
+        self.assertLessEqual(ad_early.new_factor, 1.10)
+        # Still damp (right-censored): NEVER speeds up; only nudges down when ratio > 0.88
+        sd_early = physics.compute_calibration_update(1.0, u * 0.60, const.FEEDBACK_STILL_DAMP, 4.0)
+        sd_late = physics.compute_calibration_update(1.0, u * 1.15, const.FEEDBACK_STILL_DAMP, 10.0)
+        self.assertFalse(sd_early.applied)
+        self.assertEqual(sd_early.new_factor, 1.0)
+        self.assertTrue(sd_late.applied)
+        self.assertLess(sd_late.new_factor, 1.0)
+        self.assertGreaterEqual(sd_late.new_factor, 0.90)
+
 
 if __name__ == "__main__":
     unittest.main()

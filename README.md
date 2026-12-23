@@ -8,12 +8,12 @@ Zero external Python dependencies. Configured entirely from the Home Assistant U
 
 ## Features
 
-- **Real drying session tracking:** start a load in any zone, run multiple loads simultaneously, move a load between zones while keeping accumulated progress, and close it with elapsed-time summary.
-- **Physics-based estimates:** Magnus-Tetens saturation vapor pressure, **Stull (2011) wet-bulb depression**, **vapor pressure deficit (VPD)**, **absolute humidity (g/m³)**, dew point, and a **two-phase drying curve** (constant-rate `0–70%` plus falling-rate `70–100%`).
-- **48-hour outdoor simulation:** combines your local outdoor sensors (bias-corrected for the first 4 hours) with hourly `weather.get_forecasts`, sublinear wind scaling (`v^0.6`), sun exposure, rain gate, wind gust warnings, and sunset checks.
+- **Multi-load tracking:** start one or multiple independent loads (even inside the **same** zone, e.g., two racks on a terrace), move any load between zones while keeping accumulated progress and delivered effort, and close loads individually.
+- **Physics-based estimates:** Magnus-Tetens saturation vapor pressure, **Stull (2011) wet-bulb depression**, temperature-diffusivity adjustment, **vapor pressure deficit (VPD)**, **absolute humidity (g/m³)**, dew point, and a **two-phase drying curve** (constant-rate `0–70%` plus falling-rate `70–100%`).
+- **48-hour outdoor simulation:** combines your local outdoor sensors (exponential bias correction with a persistent microclimate floor) with cached hourly `weather.get_forecasts`, tuned wind scaling (`v^0.75`), sun exposure, rain gate, wind gust warnings, and sunset checks.
 - **Smart indoor advice:** compares **indoor vs. outdoor absolute humidity** (not misleading relative humidity) before advising whether to open or close windows, detects window + radiator waste, warns when heating needs ventilation, flags mold risk, and prioritizes equipment by efficiency (dehumidifier, circulation fan, AC `dry` only when `T >= 21 °C` and `RH >= 60%`, or AC `heat` / heating adjustments).
 - **Device-linked actions:** one-tap `airdry.apply_recommended_action` triggers your linked AC, radiator, fan, dehumidifier, or manual boost switch.
-- **Manual calibration (v1.0):** per-zone speed factor (`0.5–2.0`, default `1.0`) to tune estimates to your rack density, spin speed, or microclimate.
+- **Censoring-safe auto-calibration (v1.1):** per-zone manual speed factor (`0.5–2.0`, default `1.0`) combined with optional finish-time feedback (`just_right`, `already_dry`, `still_damp`). Checking late (`already_dry`) **never** slows the model down.
 - **Decoupled channels:** ships with optional **Mobile App** and **Telegram** automation blueprints.
 - **Localized:** English (`en`) and Spanish (`es`).
 
@@ -85,11 +85,12 @@ After creating the hub, click **Add drying zone** to add any number of zones:
 
 ### Actions
 
-- `airdry.start_drying` — start/restart a session (`zone`, optional `load_type`, `initial_progress`). Supports optional response.
-- `airdry.move_drying` — move a session (`from_zone`, `to_zone`) keeping progress and start time.
-- `airdry.finish_drying` — close a session (`zone`) and return elapsed time & final progress.
-- `airdry.evaluate` — refresh and return detailed JSON metrics/advice for one or all zones (`SupportsResponse.ONLY`).
+- `airdry.start_drying` — start a new load (`zone`, optional `load_type`, `initial_progress`, `label`, `replace_existing`). Supports optional response.
+- `airdry.move_drying` — move a load (`to_zone`, plus `session_id` or `from_zone`) keeping progress, delivered units, and start time.
+- `airdry.finish_drying` — close a load (`session_id` or `zone`, optional censoring-safe `feedback`: `none` / `just_right` / `already_dry` / `still_damp`) and return elapsed time, final progress, and calibration result.
+- `airdry.evaluate` — refresh forecasts/sensors and return detailed JSON metrics, active `sessions`, and advice for one or all zones (`SupportsResponse.ONLY`).
 - `airdry.apply_recommended_action` — run a suggested climate action (`zone`, optional `action_type`).
+- `airdry.reset_calibration` — reset a zone's learned auto-calibration factor back to `1.0`.
 
 ### Events
 
@@ -112,7 +113,7 @@ Import from `blueprints/automation/airdry/` (or via GitHub URL once published):
 
 ## Roadmap
 
-- **v1.1:** Optional automatic per-zone calibration based on user feedback when closing sessions (`just_right`, `still_damp`, `already_very_dry`).
+- **v1.1:** Multiple concurrent loads per zone, persistent microclimate bias correction, forecast caching, and censoring-safe auto-calibration from finish feedback (`just_right`, `already_dry`, `still_damp`).
 - **v1.2:** Optional spin-speed factor (`800–1600 RPM`) and washer integration presets.
 
 ---

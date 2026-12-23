@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
@@ -28,6 +29,7 @@ from .const import (
     ACTION_MANUAL_BOOST_ON,
     CONF_AC_ENTITY,
     CONF_AREA_ID,
+    CONF_AUTO_CALIBRATION,
     CONF_CALIBRATION_FACTOR,
     CONF_DEFAULT_LOAD_TYPE,
     CONF_DEHUMIDIFIER_ENTITY,
@@ -50,6 +52,7 @@ from .const import (
     CONF_WINDOW_SENSORS,
     CONF_ZONE_TYPE,
     DEBOUNCE_SECONDS,
+    DEFAULT_AUTO_CALIBRATION,
     DEFAULT_CALIBRATION_FACTOR,
     DEFAULT_MOLD_RH_THRESHOLD,
     DEFAULT_RAIN_PROB_THRESHOLD,
@@ -63,10 +66,18 @@ from .const import (
     EVENT_RAIN_ALERT,
     EVENT_SESSION_FINISHED,
     EVENT_SESSION_STARTED,
+    FEEDBACK_NONE,
+    FORECAST_CACHE_TTL_MINUTES,
     LOAD_NORMAL,
     LOAD_TYPES,
+    MAX_AUTO_CALIBRATION_FACTOR,
+    MAX_CALIBRATION_FACTOR,
     MAX_DELTA_MINUTES,
+    MAX_SESSIONS_PER_ZONE,
+    MIN_AUTO_CALIBRATION_FACTOR,
+    MIN_CALIBRATION_FACTOR,
     OUTDOOR_ZONE_TYPES,
+    PASSIVE_SAVE_INTERVAL_MINUTES,
     RAIN_CONDITIONS,
     STATUS_DRY,
     STATUS_DRYING,
@@ -77,7 +88,6 @@ from .const import (
     WIND_EXPOSED,
     ZONE_TYPE_INDOOR,
     ZONE_TYPE_OUTDOOR,
-    ZONE_TYPE_OUTDOOR_COVERED,
 )
 from .physics import (
     TOTAL_EFFECTIVE_UNITS,
@@ -89,6 +99,8 @@ from .physics import (
     ZoneSpec,
     advance_progress,
     clamp,
+    compute_calibration_update,
+    compute_delivered_units_step,
     compute_indoor_rate,
     compute_psychrometrics,
     estimate_indoor_hours,
@@ -110,6 +122,38 @@ def _first_not_none(*values: float | None) -> float | None:
 
 
 @dataclass(slots=True)
+class SessionRuntimeData:
+    """Computed live snapshot for a single active drying load."""
+
+    session_id: str
+    zone_id: str
+    zone_name: str
+    label: str | None
+    load_type: str
+    status: str
+    started_at: datetime
+    progress_pct: float
+    delivered_units: float
+    time_remaining_hours: float
+    estimated_ready: datetime | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "zone_id": self.zone_id,
+            "zone_name": self.zone_name,
+            "label": self.label,
+            "load_type": self.load_type,
+            "status": self.status,
+            "started_at": self.started_at.isoformat(),
+            "progress_pct": round(self.progress_pct, 1),
+            "delivered_units": round(self.delivered_units, 1),
+            "time_remaining_hours": round(self.time_remaining_hours, 1),
+            "estimated_ready": self.estimated_ready.isoformat() if self.estimated_ready else None,
+        }
+
+
+@dataclass(slots=True)
 class ZoneRuntimeData:
     """Computed live snapshot for a single drying zone."""
 
@@ -119,6 +163,8 @@ class ZoneRuntimeData:
     status: str
     load_type: str
     session_active: bool
+    active_loads_count: int
+    sessions: list[SessionRuntimeData]
     started_at: datetime | None
     progress_pct: float
     estimate_normal_hours: float
@@ -135,6 +181,10 @@ class ZoneRuntimeData:
     rate_pct_h: float
     manual_boost: bool
     has_manual_boost: bool
+    manual_calibration_factor: float
+    auto_calibration_factor: float
+    auto_calibration_samples: int
+    effective_calibration_factor: float
     available: bool
 
 
@@ -146,11 +196,12 @@ class AirDryData:
     best_zone_id: str | None
     best_zone_name: str | None
     active_sessions_count: int
+    sessions: list[SessionRuntimeData]
     outdoor_conditions: OutdoorConditions
 
 
 class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
-    """Coordinate sensor reads, weather forecasts, drying sessions, and advice."""
+    """Coordinate sensor reads, weather forecasts, multi-load sessions, and advice."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.entry = entry
@@ -165,6 +216,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         )
         self._unsub_listeners: list[Callable[[], None]] = []
         self._unsub_debounce: Callable[[], None] | None = None
+        self._forecast_cache: dict[str, tuple[datetime, list[HourlyForecastPoint]]] = {}
+        self._force_forecast_refresh: bool = False
+        self._last_passive_save: datetime | None = None
 
     def _option(self, key: str, default: Any) -> Any:
         if key in self.entry.options:
@@ -177,6 +231,18 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             for sub in self.entry.subentries.values()
             if sub.subentry_type == SUBENTRY_TYPE_ZONE
         ]
+
+    def _auto_calibration_info(self, zone_id: str) -> tuple[float, int]:
+        raw = self.store.auto_calibration.get(zone_id)
+        if not isinstance(raw, dict):
+            return 1.0, 0
+        factor = clamp(
+            float(raw.get("factor", 1.0)),
+            MIN_AUTO_CALIBRATION_FACTOR,
+            MAX_AUTO_CALIBRATION_FACTOR,
+        )
+        samples = max(0, int(raw.get("samples", 0)))
+        return factor, samples
 
     def _tracked_entities(self) -> set[str]:
         entities: set[str] = set()
@@ -275,10 +341,19 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             return None
 
     async def _async_fetch_hourly_forecast(
-        self, weather_entity: str | None
+        self, weather_entity: str | None, now: datetime
     ) -> list[HourlyForecastPoint]:
         if not weather_entity:
             return []
+
+        cached = self._forecast_cache.get(weather_entity)
+        if (
+            cached is not None
+            and not self._force_forecast_refresh
+            and (now - cached[0]) < timedelta(minutes=FORECAST_CACHE_TTL_MINUTES)
+        ):
+            return cached[1]
+
         try:
             response = await self.hass.services.async_call(
                 "weather",
@@ -289,13 +364,13 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             )
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Failed to fetch forecast for %s: %s", weather_entity, err)
-            return []
+            return cached[1] if cached is not None else []
 
         if not isinstance(response, dict):
-            return []
+            return cached[1] if cached is not None else []
         raw_list = response.get(weather_entity, {}).get("forecast", [])
         if not isinstance(raw_list, list):
-            return []
+            return cached[1] if cached is not None else []
 
         points: list[HourlyForecastPoint] = []
         for row in raw_list[:48]:
@@ -328,6 +403,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     precipitation_probability=float(row.get("precipitation_probability") or 0.0),
                 )
             )
+        self._forecast_cache[weather_entity] = (now, points)
         return points
 
     def _build_outdoor_conditions(
@@ -436,9 +512,12 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         weather_id = self.entry.data.get(CONF_WEATHER_ENTITY)
         fallback_id = self.entry.data.get(CONF_FALLBACK_WEATHER_ENTITY)
 
-        forecast = await self._async_fetch_hourly_forecast(weather_id)
-        if not forecast and fallback_id:
-            forecast = await self._async_fetch_hourly_forecast(fallback_id)
+        try:
+            forecast = await self._async_fetch_hourly_forecast(weather_id, now)
+            if not forecast and fallback_id:
+                forecast = await self._async_fetch_hourly_forecast(fallback_id, now)
+        finally:
+            self._force_forecast_refresh = False
 
         rain_threshold = int(self._option(CONF_RAIN_PROB_THRESHOLD, DEFAULT_RAIN_PROB_THRESHOLD))
         gust_threshold = float(self._option(CONF_WIND_GUST_THRESHOLD, DEFAULT_WIND_GUST_THRESHOLD))
@@ -457,7 +536,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
         subentries = self._zone_subentries()
         store_dirty = False
+        important_dirty = False
         events_to_fire: list[tuple[str, dict[str, Any]]] = []
+        all_session_runtimes: list[SessionRuntimeData] = []
 
         # First pass: evaluate all outdoor zones so indoor advice can compare against them
         outdoor_normal_hours: dict[str, tuple[str, float, bool]] = {}
@@ -468,15 +549,19 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             if zone_type not in OUTDOOR_ZONE_TYPES:
                 continue
 
+            manual_cal = float(
+                sub.data.get(CONF_CALIBRATION_FACTOR, DEFAULT_CALIBRATION_FACTOR)
+            )
+            auto_cal, auto_samples = self._auto_calibration_info(sub.subentry_id)
+            eff_cal = clamp(manual_cal * auto_cal, MIN_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR)
+
             spec = ZoneSpec(
                 zone_id=sub.subentry_id,
                 name=sub.title,
                 zone_type=zone_type,
                 wind_exposure=str(sub.data.get(CONF_WIND_EXPOSURE, WIND_EXPOSED)),
                 sun_exposure=str(sub.data.get(CONF_SUN_EXPOSURE, SUN_FULL)),
-                calibration_factor=float(
-                    sub.data.get(CONF_CALIBRATION_FACTOR, DEFAULT_CALIBRATION_FACTOR)
-                ),
+                calibration_factor=eff_cal,
             )
             zone_out = self._build_outdoor_conditions(
                 forecast,
@@ -489,7 +574,6 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             if load_type not in LOAD_TYPES:
                 load_type = LOAD_NORMAL
 
-            session = self.store.sessions.get(spec.zone_id)
             sim_normal = simulate_outdoor_drying(
                 remaining_units_normal=TOTAL_EFFECTIVE_UNITS,
                 current=zone_out,
@@ -499,121 +583,178 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 now_dt=now,
             )
 
-            if session is not None:
-                load_type = session.load_type
-                if session.last_tick_at is not None:
-                    delta_min = clamp(
-                        (now - session.last_tick_at).total_seconds() / 60.0,
-                        0.0,
-                        MAX_DELTA_MINUTES,
-                    )
-                    if delta_min > 0:
-                        getting_wet = zone_out.is_raining and zone_type == ZONE_TYPE_OUTDOOR
-                        session.progress_pct = advance_progress(
-                            session.progress_pct,
-                            sim_normal.current_rate_pct_h,
-                            session.load_type,
-                            delta_min,
-                            is_getting_wet=getting_wet,
-                        )
-                        store_dirty = True
-                session.last_tick_at = now
-                rem_units = remaining_effective_units(session.progress_pct) * load_factor_for(
-                    session.load_type
-                )
-                sim_active = simulate_outdoor_drying(
-                    remaining_units_normal=rem_units,
-                    current=zone_out,
-                    forecast=forecast,
-                    zone=spec,
-                    rain_prob_threshold=rain_threshold,
-                    now_dt=now,
-                )
-                progress_pct = session.progress_pct
-                time_remaining = sim_active.hours
-                estimated_ready = (
-                    now + timedelta(hours=sim_active.hours) if progress_pct < 100.0 else now
-                )
-                finishes_after_sunset = (
-                    next_sunset is not None and estimated_ready > next_sunset
-                )
-                advice = evaluate_outdoor_advice(
-                    zone_out,
-                    psy,
-                    sim_active,
-                    zone_type=zone_type,
-                    wind_gust_threshold_kmh=gust_threshold,
-                    finishes_after_sunset=finishes_after_sunset,
-                )
-                if advice.rain_risk and zone_type == ZONE_TYPE_OUTDOOR:
-                    status = STATUS_RAIN_ALERT
-                elif progress_pct >= 100.0:
-                    status = STATUS_DRY
-                else:
-                    status = STATUS_DRYING
+            zone_sessions = self.store.sessions.get(spec.zone_id, [])
+            session_runtimes: list[SessionRuntimeData] = []
+            sim_for_attrs = sim_normal
 
-                if progress_pct >= 100.0 and not session.dry_event_sent:
-                    session.dry_event_sent = True
-                    store_dirty = True
-                    events_to_fire.append(
-                        (
-                            EVENT_ESTIMATED_DRY,
-                            {
-                                "entry_id": self.entry.entry_id,
-                                "zone_id": spec.zone_id,
-                                "zone_name": spec.name,
-                                "load_type": session.load_type,
-                            },
+            if zone_sessions:
+                longest_sim = None
+                for session in zone_sessions:
+                    if not session.session_id:
+                        session.session_id = uuid4().hex[:8]
+                        important_dirty = True
+                    if session.last_tick_at is not None:
+                        delta_min = clamp(
+                            (now - session.last_tick_at).total_seconds() / 60.0,
+                            0.0,
+                            MAX_DELTA_MINUTES,
                         )
+                        if delta_min > 0:
+                            getting_wet = zone_out.is_raining and zone_type == ZONE_TYPE_OUTDOOR
+                            session.progress_pct = advance_progress(
+                                session.progress_pct,
+                                sim_normal.current_rate_pct_h,
+                                session.load_type,
+                                delta_min,
+                                is_getting_wet=getting_wet,
+                            )
+                            session.delivered_units += compute_delivered_units_step(
+                                sim_normal.current_rate_pct_h,
+                                session.load_type,
+                                delta_min,
+                                is_getting_wet=getting_wet,
+                            )
+                            store_dirty = True
+                    session.last_tick_at = now
+                    rem_units = remaining_effective_units(session.progress_pct) * load_factor_for(
+                        session.load_type
                     )
-
-                rain_imminent = zone_out.is_raining or (
-                    sim_active.first_rain_in_hours is not None
-                    and sim_active.first_rain_in_hours <= 2
-                )
-                if advice.rain_risk and rain_imminent and not session.rain_alert_sent:
-                    session.rain_alert_sent = True
-                    store_dirty = True
-                    events_to_fire.append(
-                        (
-                            EVENT_RAIN_ALERT,
-                            {
-                                "entry_id": self.entry.entry_id,
-                                "zone_id": spec.zone_id,
-                                "zone_name": spec.name,
-                                "raining_now": zone_out.is_raining,
-                                "rain_expected_at": (
-                                    sim_active.first_rain_at.isoformat()
-                                    if sim_active.first_rain_at
-                                    else None
-                                ),
-                                "rain_probability": sim_active.first_rain_prob,
-                            },
-                        )
+                    sim_sess = simulate_outdoor_drying(
+                        remaining_units_normal=rem_units,
+                        current=zone_out,
+                        forecast=forecast,
+                        zone=spec,
+                        rain_prob_threshold=rain_threshold,
+                        now_dt=now,
                     )
+                    s_ready = (
+                        now + timedelta(hours=sim_sess.hours)
+                        if session.progress_pct < 100.0
+                        else now
+                    )
+                    s_after_sunset = next_sunset is not None and s_ready > next_sunset
+                    s_advice = evaluate_outdoor_advice(
+                        zone_out,
+                        psy,
+                        sim_sess,
+                        zone_type=zone_type,
+                        wind_gust_threshold_kmh=gust_threshold,
+                        finishes_after_sunset=s_after_sunset,
+                    )
+                    if s_advice.rain_risk and zone_type == ZONE_TYPE_OUTDOOR:
+                        s_status = STATUS_RAIN_ALERT
+                    elif session.progress_pct >= 100.0:
+                        s_status = STATUS_DRY
+                    else:
+                        s_status = STATUS_DRYING
 
-                if session.last_primary_advice != advice.primary_code:
-                    prev = session.last_primary_advice
-                    session.last_primary_advice = advice.primary_code
-                    store_dirty = True
-                    if prev is not None:
+                    if session.progress_pct >= 100.0 and not session.dry_event_sent:
+                        session.dry_event_sent = True
+                        important_dirty = True
                         events_to_fire.append(
                             (
-                                EVENT_ADVICE_CHANGED,
+                                EVENT_ESTIMATED_DRY,
                                 {
                                     "entry_id": self.entry.entry_id,
+                                    "session_id": session.session_id,
+                                    "label": session.label,
                                     "zone_id": spec.zone_id,
                                     "zone_name": spec.name,
-                                    "previous_advice": prev,
-                                    "primary_advice": advice.primary_code,
+                                    "load_type": session.load_type,
                                 },
                             )
                         )
-                sim_for_attrs = sim_active
+
+                    rain_imminent = zone_out.is_raining or (
+                        sim_sess.first_rain_in_hours is not None
+                        and sim_sess.first_rain_in_hours <= 2
+                    )
+                    if s_advice.rain_risk and rain_imminent and not session.rain_alert_sent:
+                        session.rain_alert_sent = True
+                        important_dirty = True
+                        events_to_fire.append(
+                            (
+                                EVENT_RAIN_ALERT,
+                                {
+                                    "entry_id": self.entry.entry_id,
+                                    "session_id": session.session_id,
+                                    "label": session.label,
+                                    "zone_id": spec.zone_id,
+                                    "zone_name": spec.name,
+                                    "raining_now": zone_out.is_raining,
+                                    "rain_expected_at": (
+                                        sim_sess.first_rain_at.isoformat()
+                                        if sim_sess.first_rain_at
+                                        else None
+                                    ),
+                                    "rain_probability": sim_sess.first_rain_prob,
+                                },
+                            )
+                        )
+
+                    if session.last_primary_advice != s_advice.primary_code:
+                        prev = session.last_primary_advice
+                        session.last_primary_advice = s_advice.primary_code
+                        important_dirty = True
+                        if prev is not None:
+                            events_to_fire.append(
+                                (
+                                    EVENT_ADVICE_CHANGED,
+                                    {
+                                        "entry_id": self.entry.entry_id,
+                                        "session_id": session.session_id,
+                                        "label": session.label,
+                                        "zone_id": spec.zone_id,
+                                        "zone_name": spec.name,
+                                        "previous_advice": prev,
+                                        "primary_advice": s_advice.primary_code,
+                                    },
+                                )
+                            )
+
+                    rt = SessionRuntimeData(
+                        session_id=session.session_id,
+                        zone_id=spec.zone_id,
+                        zone_name=spec.name,
+                        label=session.label,
+                        load_type=session.load_type,
+                        status=s_status,
+                        started_at=session.started_at,
+                        progress_pct=round(session.progress_pct, 1),
+                        delivered_units=round(session.delivered_units, 1),
+                        time_remaining_hours=round(sim_sess.hours, 1),
+                        estimated_ready=s_ready if session.progress_pct < 100.0 else None,
+                    )
+                    session_runtimes.append(rt)
+                    if longest_sim is None or sim_sess.hours > longest_sim[0].hours:
+                        longest_sim = (sim_sess, s_advice)
+
+                assert longest_sim is not None
+                sim_for_attrs, advice = longest_sim
+                all_session_runtimes.extend(session_runtimes)
+                progress_pct = min(s.progress_pct for s in session_runtimes)
+                time_remaining = max(s.time_remaining_hours for s in session_runtimes)
+                ready_candidates = [
+                    s.estimated_ready for s in session_runtimes if s.estimated_ready is not None
+                ]
+                estimated_ready = max(ready_candidates) if ready_candidates else None
+                started_at = min(s.started_at for s in session_runtimes)
+                load_type = (
+                    session_runtimes[0].load_type
+                    if len(session_runtimes) == 1
+                    else max(session_runtimes, key=lambda s: s.time_remaining_hours).load_type
+                )
+                if advice.rain_risk and zone_type == ZONE_TYPE_OUTDOOR:
+                    status = STATUS_RAIN_ALERT
+                elif all(s.progress_pct >= 100.0 for s in session_runtimes):
+                    status = STATUS_DRY
+                else:
+                    status = STATUS_DRYING
             else:
                 progress_pct = 0.0
                 time_remaining = None
                 estimated_ready = None
+                started_at = None
                 finishes_after_sunset = (
                     next_sunset is not None
                     and (now + timedelta(hours=sim_normal.hours)) > next_sunset
@@ -627,7 +768,6 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     finishes_after_sunset=finishes_after_sunset,
                 )
                 status = STATUS_IDLE
-                sim_for_attrs = sim_normal
 
             rain_soon_flag = (
                 not zone_out.is_raining
@@ -648,8 +788,10 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 suggested_area=self._area_name_for(sub.data.get(CONF_AREA_ID)),
                 status=status,
                 load_type=load_type,
-                session_active=session is not None,
-                started_at=session.started_at if session else None,
+                session_active=bool(session_runtimes),
+                active_loads_count=len(session_runtimes),
+                sessions=session_runtimes,
+                started_at=started_at,
                 progress_pct=round(progress_pct, 1),
                 estimate_normal_hours=round(sim_normal.hours, 1),
                 time_remaining_hours=(
@@ -667,6 +809,10 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 rate_pct_h=round(sim_normal.current_rate_pct_h, 2),
                 manual_boost=False,
                 has_manual_boost=False,
+                manual_calibration_factor=round(manual_cal, 3),
+                auto_calibration_factor=round(auto_cal, 3),
+                auto_calibration_samples=auto_samples,
+                effective_calibration_factor=round(eff_cal, 3),
                 available=True,
             )
 
@@ -685,13 +831,17 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             if zone_type != ZONE_TYPE_INDOOR:
                 continue
 
+            manual_cal = float(
+                sub.data.get(CONF_CALIBRATION_FACTOR, DEFAULT_CALIBRATION_FACTOR)
+            )
+            auto_cal, auto_samples = self._auto_calibration_info(sub.subentry_id)
+            eff_cal = clamp(manual_cal * auto_cal, MIN_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR)
+
             spec = ZoneSpec(
                 zone_id=sub.subentry_id,
                 name=sub.title,
                 zone_type=zone_type,
-                calibration_factor=float(
-                    sub.data.get(CONF_CALIBRATION_FACTOR, DEFAULT_CALIBRATION_FACTOR)
-                ),
+                calibration_factor=eff_cal,
             )
             temp_c = self._read_float(sub.data.get(CONF_TEMP_SENSOR))
             rh_pct = self._read_float(sub.data.get(CONF_HUMIDITY_SENSOR))
@@ -768,38 +918,102 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             if load_type not in LOAD_TYPES:
                 load_type = LOAD_NORMAL
 
-            session = self.store.sessions.get(spec.zone_id)
-            if session is not None:
-                load_type = session.load_type
-                if session.last_tick_at is not None and available:
-                    delta_min = clamp(
-                        (now - session.last_tick_at).total_seconds() / 60.0,
-                        0.0,
-                        MAX_DELTA_MINUTES,
-                    )
-                    if delta_min > 0:
-                        session.progress_pct = advance_progress(
-                            session.progress_pct,
-                            rate,
-                            session.load_type,
-                            delta_min,
+            zone_sessions = self.store.sessions.get(spec.zone_id, [])
+            session_runtimes: list[SessionRuntimeData] = []
+
+            if zone_sessions:
+                for session in zone_sessions:
+                    if not session.session_id:
+                        session.session_id = uuid4().hex[:8]
+                        important_dirty = True
+                    if session.last_tick_at is not None and available:
+                        delta_min = clamp(
+                            (now - session.last_tick_at).total_seconds() / 60.0,
+                            0.0,
+                            MAX_DELTA_MINUTES,
                         )
-                        store_dirty = True
-                session.last_tick_at = now
-                progress_pct = session.progress_pct
-                rem_units = remaining_effective_units(progress_pct) * load_factor_for(
-                    session.load_type
+                        if delta_min > 0:
+                            session.progress_pct = advance_progress(
+                                session.progress_pct,
+                                rate,
+                                session.load_type,
+                                delta_min,
+                            )
+                            session.delivered_units += compute_delivered_units_step(
+                                rate,
+                                session.load_type,
+                                delta_min,
+                            )
+                            store_dirty = True
+                    session.last_tick_at = now
+                    rem_units = remaining_effective_units(session.progress_pct) * load_factor_for(
+                        session.load_type
+                    )
+                    s_remaining = estimate_indoor_hours(rem_units, rate)
+                    s_ready = (
+                        now + timedelta(hours=s_remaining)
+                        if session.progress_pct < 100.0
+                        else now
+                    )
+                    s_status = STATUS_DRY if session.progress_pct >= 100.0 else STATUS_DRYING
+
+                    if session.progress_pct >= 100.0 and not session.dry_event_sent:
+                        session.dry_event_sent = True
+                        important_dirty = True
+                        events_to_fire.append(
+                            (
+                                EVENT_ESTIMATED_DRY,
+                                {
+                                    "entry_id": self.entry.entry_id,
+                                    "session_id": session.session_id,
+                                    "label": session.label,
+                                    "zone_id": spec.zone_id,
+                                    "zone_name": spec.name,
+                                    "load_type": session.load_type,
+                                },
+                            )
+                        )
+
+                    session_runtimes.append(
+                        SessionRuntimeData(
+                            session_id=session.session_id,
+                            zone_id=spec.zone_id,
+                            zone_name=spec.name,
+                            label=session.label,
+                            load_type=session.load_type,
+                            status=s_status,
+                            started_at=session.started_at,
+                            progress_pct=round(session.progress_pct, 1),
+                            delivered_units=round(session.delivered_units, 1),
+                            time_remaining_hours=round(s_remaining, 1),
+                            estimated_ready=s_ready if session.progress_pct < 100.0 else None,
+                        )
+                    )
+
+                all_session_runtimes.extend(session_runtimes)
+                progress_pct = min(s.progress_pct for s in session_runtimes)
+                time_remaining = max(s.time_remaining_hours for s in session_runtimes)
+                ready_candidates = [
+                    s.estimated_ready for s in session_runtimes if s.estimated_ready is not None
+                ]
+                estimated_ready = max(ready_candidates) if ready_candidates else None
+                started_at = min(s.started_at for s in session_runtimes)
+                load_type = (
+                    session_runtimes[0].load_type
+                    if len(session_runtimes) == 1
+                    else max(session_runtimes, key=lambda s: s.time_remaining_hours).load_type
                 )
-                time_remaining = estimate_indoor_hours(rem_units, rate)
-                estimated_ready = (
-                    now + timedelta(hours=time_remaining) if progress_pct < 100.0 else now
+                status = (
+                    STATUS_DRY
+                    if all(s.progress_pct >= 100.0 for s in session_runtimes)
+                    else STATUS_DRYING
                 )
-                status = STATUS_DRY if progress_pct >= 100.0 else STATUS_DRYING
                 eval_hours = time_remaining
             else:
                 progress_pct = 0.0
                 time_remaining = None
                 estimated_ready = None
+                started_at = None
                 status = STATUS_IDLE
                 eval_hours = est_normal
 
@@ -826,31 +1040,19 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 best_outdoor_name=best_safe_outdoor[0] if best_safe_outdoor else None,
             )
 
-            if session is not None:
-                if progress_pct >= 100.0 and not session.dry_event_sent:
-                    session.dry_event_sent = True
-                    store_dirty = True
-                    events_to_fire.append(
-                        (
-                            EVENT_ESTIMATED_DRY,
-                            {
-                                "entry_id": self.entry.entry_id,
-                                "zone_id": spec.zone_id,
-                                "zone_name": spec.name,
-                                "load_type": session.load_type,
-                            },
-                        )
-                    )
+            for session in zone_sessions:
                 if session.last_primary_advice != advice.primary_code:
                     prev = session.last_primary_advice
                     session.last_primary_advice = advice.primary_code
-                    store_dirty = True
+                    important_dirty = True
                     if prev is not None:
                         events_to_fire.append(
                             (
                                 EVENT_ADVICE_CHANGED,
                                 {
                                     "entry_id": self.entry.entry_id,
+                                    "session_id": session.session_id,
+                                    "label": session.label,
                                     "zone_id": spec.zone_id,
                                     "zone_name": spec.name,
                                     "previous_advice": prev,
@@ -865,8 +1067,10 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 suggested_area=self._area_name_for(sub.data.get(CONF_AREA_ID)),
                 status=status,
                 load_type=load_type,
-                session_active=session is not None,
-                started_at=session.started_at if session else None,
+                session_active=bool(session_runtimes),
+                active_loads_count=len(session_runtimes),
+                sessions=session_runtimes,
+                started_at=started_at,
                 progress_pct=round(progress_pct, 1),
                 estimate_normal_hours=round(est_normal, 1),
                 time_remaining_hours=(
@@ -887,22 +1091,34 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 rate_pct_h=round(rate, 2),
                 manual_boost=manual_boost,
                 has_manual_boost=has_manual_boost,
+                manual_calibration_factor=round(manual_cal, 3),
+                auto_calibration_factor=round(auto_cal, 3),
+                auto_calibration_samples=auto_samples,
+                effective_calibration_factor=round(eff_cal, 3),
                 available=available,
             )
 
-        if store_dirty:
+        if important_dirty or (
+            store_dirty
+            and (
+                self._last_passive_save is None
+                or (now - self._last_passive_save) >= timedelta(minutes=PASSIVE_SAVE_INTERVAL_MINUTES)
+            )
+        ):
             await self.store.async_save()
+            self._last_passive_save = now
 
         for event_name, payload in events_to_fire:
             self.hass.bus.async_fire(event_name, payload)
 
+        all_session_runtimes.sort(key=lambda s: s.started_at)
         best_zone = self._select_best_zone(all_zones)
-        active_count = sum(1 for z in all_zones.values() if z.session_active)
         return AirDryData(
             zones=all_zones,
             best_zone_id=best_zone.spec.zone_id if best_zone else None,
             best_zone_name=best_zone.spec.name if best_zone else None,
-            active_sessions_count=active_count,
+            active_sessions_count=len(all_session_runtimes),
+            sessions=all_session_runtimes,
             outdoor_conditions=base_outdoor,
         )
 
@@ -925,100 +1141,255 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 return sub.subentry_id
         raise ServiceValidationError(f"Unknown AirDry zone: {zone_ref}")
 
+    def find_session(self, session_id: str) -> tuple[str, SessionState]:
+        """Locate an active drying session by session_id across all zones."""
+        sid = session_id.strip()
+        for zone_id, zone_sessions in self.store.sessions.items():
+            for session in zone_sessions:
+                if session.session_id == sid:
+                    return zone_id, session
+        raise ServiceValidationError(f"Unknown AirDry session_id: {session_id}")
+
+    def _save_now_marker(self) -> None:
+        self._last_passive_save = dt_util.utcnow()
+
     async def async_start_drying(
         self,
         zone_id: str,
         load_type: str | None = None,
         initial_progress: float = 0.0,
+        label: str | None = None,
+        replace_existing: bool = False,
     ) -> dict[str, Any]:
-        """Start (or restart) a drying session in a zone."""
+        """Start a new drying load in a zone (supports multiple concurrent loads per zone)."""
         resolved_id = self.resolve_zone_id(zone_id)
         default_load = str(self._option(CONF_DEFAULT_LOAD_TYPE, LOAD_NORMAL))
         chosen_load = load_type or self.store.load_types.get(resolved_id, default_load)
         if chosen_load not in LOAD_TYPES:
             raise ServiceValidationError(f"Invalid load_type: {chosen_load}")
 
+        existing = list(self.store.sessions.get(resolved_id, []))
+        if replace_existing:
+            existing = []
+        elif len(existing) >= MAX_SESSIONS_PER_ZONE:
+            raise ServiceValidationError(
+                f"Maximum concurrent loads ({MAX_SESSIONS_PER_ZONE}) reached for zone {zone_id}"
+            )
+
         now = dt_util.utcnow()
-        self.store.load_types[resolved_id] = chosen_load
-        self.store.sessions[resolved_id] = SessionState(
+        init_p = clamp(float(initial_progress), 0.0, 100.0)
+        new_session = SessionState(
+            session_id=uuid4().hex[:8],
+            label=str(label).strip() if label else None,
             started_at=now,
             load_type=chosen_load,
-            progress_pct=clamp(float(initial_progress), 0.0, 100.0),
+            progress_pct=init_p,
+            delivered_units=max(0.0, TOTAL_EFFECTIVE_UNITS - remaining_effective_units(init_p)),
             last_tick_at=now,
         )
+        existing.append(new_session)
+        self.store.load_types[resolved_id] = chosen_load
+        self.store.sessions[resolved_id] = existing
         await self.store.async_save()
+        self._save_now_marker()
         await self.async_refresh()
 
         zone = self.data.zones[resolved_id]
+        sess_rt = next(
+            (s.as_dict() for s in zone.sessions if s.session_id == new_session.session_id),
+            None,
+        )
         self.hass.bus.async_fire(
             EVENT_SESSION_STARTED,
             {
                 "entry_id": self.entry.entry_id,
+                "session_id": new_session.session_id,
+                "label": new_session.label,
                 "zone_id": zone.spec.zone_id,
                 "zone_name": zone.spec.name,
-                "load_type": zone.load_type,
-                "estimated_hours": zone.time_remaining_hours,
+                "load_type": new_session.load_type,
+                "estimated_hours": sess_rt["time_remaining_hours"] if sess_rt else zone.time_remaining_hours,
                 "primary_advice": zone.advice.primary_code,
             },
         )
-        return self.build_evaluation_payload(resolved_id)
+        return {
+            **self.build_evaluation_payload(resolved_id),
+            "session": sess_rt,
+        }
 
-    async def async_move_drying(self, from_zone: str, to_zone: str) -> dict[str, Any]:
-        """Move an active drying session while preserving progress and start time."""
-        src_id = self.resolve_zone_id(from_zone)
+    async def async_move_drying(
+        self,
+        to_zone: str,
+        from_zone: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Move an active drying load while preserving progress, start time, and units."""
         dst_id = self.resolve_zone_id(to_zone)
+        if session_id:
+            src_id, session = self.find_session(session_id)
+            if from_zone is not None and self.resolve_zone_id(from_zone) != src_id:
+                raise ServiceValidationError(
+                    f"Session {session_id} is not in zone {from_zone}"
+                )
+        elif from_zone:
+            src_id = self.resolve_zone_id(from_zone)
+            src_list = self.store.sessions.get(src_id, [])
+            if not src_list:
+                raise ServiceValidationError(f"No active drying session in zone: {from_zone}")
+            session = src_list[0]
+        else:
+            raise ServiceValidationError("Either from_zone or session_id is required")
+
         if src_id == dst_id:
-            return self.build_evaluation_payload(dst_id)
-        session = self.store.sessions.pop(src_id, None)
-        if session is None:
-            raise ServiceValidationError(f"No active drying session in zone: {from_zone}")
+            zone = self.data.zones[dst_id]
+            sess_rt = next(
+                (s.as_dict() for s in zone.sessions if s.session_id == session.session_id),
+                None,
+            )
+            return {**self.build_evaluation_payload(dst_id), "session": sess_rt}
+
+        dst_list = list(self.store.sessions.get(dst_id, []))
+        if len(dst_list) >= MAX_SESSIONS_PER_ZONE:
+            raise ServiceValidationError(
+                f"Maximum concurrent loads ({MAX_SESSIONS_PER_ZONE}) reached for zone {to_zone}"
+            )
+
+        src_list = [s for s in self.store.sessions.get(src_id, []) if s.session_id != session.session_id]
+        if src_list:
+            self.store.sessions[src_id] = src_list
+        else:
+            self.store.sessions.pop(src_id, None)
+            self.store.manual_boosts.pop(src_id, None)
 
         session.rain_alert_sent = False
         session.last_tick_at = dt_util.utcnow()
-        self.store.sessions[dst_id] = session
+        dst_list.append(session)
+        self.store.sessions[dst_id] = dst_list
         self.store.load_types[dst_id] = session.load_type
-        self.store.manual_boosts.pop(src_id, None)
         await self.store.async_save()
+        self._save_now_marker()
         await self.async_refresh()
-        return self.build_evaluation_payload(dst_id)
 
-    async def async_finish_drying(self, zone_id: str) -> dict[str, Any]:
-        """Finish an active drying session and return its summary."""
-        resolved_id = self.resolve_zone_id(zone_id)
-        session = self.store.sessions.pop(resolved_id, None)
-        if session is None:
-            raise ServiceValidationError(f"No active drying session in zone: {zone_id}")
+        zone = self.data.zones[dst_id]
+        sess_rt = next(
+            (s.as_dict() for s in zone.sessions if s.session_id == session.session_id),
+            None,
+        )
+        return {
+            **self.build_evaluation_payload(dst_id),
+            "session": sess_rt,
+        }
 
-        self.store.manual_boosts.pop(resolved_id, None)
+    async def async_finish_drying(
+        self,
+        zone_id: str | None = None,
+        session_id: str | None = None,
+        feedback: str = FEEDBACK_NONE,
+    ) -> dict[str, Any]:
+        """Finish an active drying load and optionally apply censoring-safe calibration."""
+        if session_id:
+            resolved_id, session = self.find_session(session_id)
+            if zone_id is not None and self.resolve_zone_id(zone_id) != resolved_id:
+                raise ServiceValidationError(
+                    f"Session {session_id} is not in zone {zone_id}"
+                )
+        elif zone_id:
+            resolved_id = self.resolve_zone_id(zone_id)
+            zone_list = self.store.sessions.get(resolved_id, [])
+            if not zone_list:
+                raise ServiceValidationError(f"No active drying session in zone: {zone_id}")
+            # Pick the load with highest progress (tie-break oldest started_at)
+            session = max(
+                zone_list,
+                key=lambda s: (s.progress_pct, -s.started_at.timestamp()),
+            )
+        else:
+            raise ServiceValidationError("Either zone or session_id is required")
+
+        remaining = [
+            s for s in self.store.sessions.get(resolved_id, []) if s.session_id != session.session_id
+        ]
+        if remaining:
+            self.store.sessions[resolved_id] = remaining
+        else:
+            self.store.sessions.pop(resolved_id, None)
+            self.store.manual_boosts.pop(resolved_id, None)
+
+        now = dt_util.utcnow()
         duration_hours = round(
-            max(0.0, (dt_util.utcnow() - session.started_at).total_seconds() / 3600.0),
+            max(0.0, (now - session.started_at).total_seconds() / 3600.0),
             2,
         )
         sub = self.entry.subentries.get(resolved_id)
         zone_name = sub.title if sub else resolved_id
+
+        calibration_summary: dict[str, Any] = {
+            "applied": False,
+            "reason": "disabled" if not bool(self._option(CONF_AUTO_CALIBRATION, DEFAULT_AUTO_CALIBRATION)) else "no_feedback",
+        }
+        if bool(self._option(CONF_AUTO_CALIBRATION, DEFAULT_AUTO_CALIBRATION)):
+            cur_factor, cur_samples = self._auto_calibration_info(resolved_id)
+            cal_res = compute_calibration_update(
+                current_factor=cur_factor,
+                delivered_units=session.delivered_units,
+                feedback=feedback,
+                elapsed_hours=duration_hours,
+            )
+            calibration_summary = {
+                "applied": cal_res.applied,
+                "reason": cal_res.reason,
+                "old_factor": cal_res.old_factor,
+                "new_factor": cal_res.new_factor,
+                "samples": cur_samples + (1 if cal_res.applied else 0),
+            }
+            if cal_res.applied:
+                self.store.auto_calibration[resolved_id] = {
+                    "factor": cal_res.new_factor,
+                    "samples": cur_samples + 1,
+                    "last_updated": now.isoformat(),
+                }
+
         await self.store.async_save()
+        self._save_now_marker()
         await self.async_refresh()
 
         summary = {
             "entry_id": self.entry.entry_id,
+            "session_id": session.session_id,
+            "label": session.label,
             "zone_id": resolved_id,
             "zone_name": zone_name,
             "load_type": session.load_type,
             "elapsed_hours": duration_hours,
             "final_progress_pct": round(session.progress_pct, 1),
+            "delivered_units": round(session.delivered_units, 1),
+            "feedback": feedback,
+            "calibration": calibration_summary,
+            "remaining_in_zone": len(remaining),
         }
         self.hass.bus.async_fire(EVENT_SESSION_FINISHED, summary)
         return summary
 
+    async def async_reset_calibration(self, zone_id: str) -> dict[str, Any]:
+        """Reset learned auto-calibration factor back to 1.0 for a zone."""
+        resolved_id = self.resolve_zone_id(zone_id)
+        self.store.auto_calibration.pop(resolved_id, None)
+        await self.store.async_save()
+        self._save_now_marker()
+        await self.async_refresh()
+        return self.build_evaluation_payload(resolved_id)
+
     async def async_set_load_type(self, zone_id: str, load_type: str) -> None:
-        """Update selected load type for a zone (and its active session if any)."""
+        """Update selected load type for a zone (and its active session if exactly one)."""
         if load_type not in LOAD_TYPES:
             raise ServiceValidationError(f"Invalid load_type: {load_type}")
         resolved_id = self.resolve_zone_id(zone_id)
         self.store.load_types[resolved_id] = load_type
-        if resolved_id in self.store.sessions:
-            self.store.sessions[resolved_id].load_type = load_type
+        zone_sessions = self.store.sessions.get(resolved_id, [])
+        if len(zone_sessions) == 1:
+            zone_sessions[0].load_type = load_type
         await self.store.async_save()
+        self._save_now_marker()
         await self.async_refresh()
 
     async def async_set_manual_boost(self, zone_id: str, enabled: bool) -> None:
@@ -1026,6 +1397,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         resolved_id = self.resolve_zone_id(zone_id)
         self.store.manual_boosts[resolved_id] = enabled
         await self.store.async_save()
+        self._save_now_marker()
         await self.async_refresh()
 
     async def async_apply_recommended_action(
@@ -1122,6 +1494,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             "status": zone.status,
             "load_type": zone.load_type,
             "session_active": zone.session_active,
+            "active_loads_count": zone.active_loads_count,
+            "sessions": [s.as_dict() for s in zone.sessions],
             "started_at": zone.started_at.isoformat() if zone.started_at else None,
             "progress_pct": zone.progress_pct,
             "estimate_normal_hours": zone.estimate_normal_hours,
@@ -1153,6 +1527,10 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             "exceeds_48h": zone.exceeds_48h,
             "manual_boost": zone.manual_boost,
             "has_manual_boost": zone.has_manual_boost,
+            "manual_calibration_factor": zone.manual_calibration_factor,
+            "auto_calibration_factor": zone.auto_calibration_factor,
+            "auto_calibration_samples": zone.auto_calibration_samples,
+            "effective_calibration_factor": zone.effective_calibration_factor,
         }
 
     def build_evaluation_payload(self, zone_id: str | None = None) -> dict[str, Any]:
@@ -1165,5 +1543,6 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             "best_zone_id": self.data.best_zone_id,
             "best_zone_name": self.data.best_zone_name,
             "active_sessions_count": self.data.active_sessions_count,
+            "sessions": [s.as_dict() for s in self.data.sessions],
             "zones": [self._serialize_zone(z) for z in self.data.zones.values()],
         }

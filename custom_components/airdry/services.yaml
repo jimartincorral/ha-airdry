@@ -1,6 +1,6 @@
 start_drying:
   name: Start drying
-  description: Start or restart an active laundry drying session in a configured AirDry zone.
+  description: Start a new laundry drying load in a configured AirDry zone (supports multiple concurrent loads per zone).
   fields:
     zone:
       name: Zone
@@ -31,6 +31,19 @@ start_drying:
           max: 100
           step: 1
           unit_of_measurement: "%"
+    label:
+      name: Load label
+      description: Optional short label to distinguish multiple loads in the same zone (e.g. Towels, Dark wash).
+      required: false
+      selector:
+        text:
+    replace_existing:
+      name: Replace existing loads
+      description: When true, clears existing active loads in that zone before starting the new one.
+      required: false
+      default: false
+      selector:
+        boolean:
     entry_id:
       name: Hub entry ID
       description: Optional config entry ID when multiple AirDry hubs are configured.
@@ -40,13 +53,19 @@ start_drying:
 
 move_drying:
   name: Move drying
-  description: Move an active drying session to another zone while keeping accumulated progress and start time.
+  description: Move an active drying load to another zone while keeping accumulated progress, delivered units, and start time.
   fields:
     from_zone:
       name: From zone
-      description: Source drying zone name or subentry ID.
-      required: true
+      description: Source drying zone name or subentry ID (optional when session_id is provided).
+      required: false
       example: Terrace
+      selector:
+        text:
+    session_id:
+      name: Session ID
+      description: Optional specific load session ID to move. Defaults to the oldest load in from_zone.
+      required: false
       selector:
         text:
     to_zone:
@@ -65,15 +84,33 @@ move_drying:
 
 finish_drying:
   name: Finish drying
-  description: Close an active drying session and return a summary of elapsed time and final progress.
+  description: Close an active drying load and optionally apply censoring-safe auto-calibration feedback.
   fields:
     zone:
       name: Zone
-      description: Drying zone name or subentry ID.
-      required: true
+      description: Drying zone name or subentry ID (optional when session_id is provided).
+      required: false
       example: Terrace
       selector:
         text:
+    session_id:
+      name: Session ID
+      description: Optional specific load session ID to close. Defaults to the load with the highest progress in zone.
+      required: false
+      selector:
+        text:
+    feedback:
+      name: Dryness feedback
+      description: Optional feedback for censoring-safe calibration. Use already_dry when you checked late (never slows the model down).
+      required: false
+      default: none
+      selector:
+        select:
+          options:
+            - none
+            - just_right
+            - already_dry
+            - still_damp
     entry_id:
       name: Hub entry ID
       description: Optional config entry ID when multiple AirDry hubs are configured.
@@ -83,7 +120,7 @@ finish_drying:
 
 evaluate:
   name: Evaluate zones
-  description: Refresh sensors and return psychrometric metrics, drying estimates, and structured advice for one or all zones.
+  description: Refresh forecasts/sensors and return psychrometric metrics, drying estimates, active sessions, and structured advice.
   fields:
     zone:
       name: Zone
@@ -123,6 +160,24 @@ apply_recommended_action:
             - heating_up
             - heating_off
             - manual_boost_on
+    entry_id:
+      name: Hub entry ID
+      description: Optional config entry ID when multiple AirDry hubs are configured.
+      required: false
+      selector:
+        text:
+
+reset_calibration:
+  name: Reset auto-calibration
+  description: Reset the learned automatic calibration factor back to 1.0 for a drying zone.
+  fields:
+    zone:
+      name: Zone
+      description: Drying zone name or subentry ID.
+      required: true
+      example: Terrace
+      selector:
+        text:
     entry_id:
       name: Hub entry ID
       description: Optional config entry ID when multiple AirDry hubs are configured.

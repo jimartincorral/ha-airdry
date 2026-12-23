@@ -27,7 +27,8 @@
           "update_interval": "Intervalo de actualización",
           "rain_prob_threshold": "Umbral de probabilidad de lluvia",
           "wind_gust_threshold": "Umbral de aviso de rachas de viento",
-          "mold_rh_threshold": "Umbral de humedad para riesgo de moho"
+          "mold_rh_threshold": "Umbral de humedad para riesgo de moho",
+          "auto_calibration": "Calibración automática según feedback al recoger"
         }
       }
     }

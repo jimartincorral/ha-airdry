@@ -106,6 +106,14 @@ class AirDryActiveSessionsSensor(AirDryHubEntity, SensorEntity):
             return 0
         return self.coordinator.data.active_sessions_count
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        if not self.coordinator.data:
+            return {"sessions": []}
+        return {
+            "sessions": [s.as_dict() for s in self.coordinator.data.sessions],
+        }
+
 
 class AirDryZoneStatusSensor(AirDryZoneEntity, SensorEntity):
     """Current status of a drying zone."""
@@ -122,6 +130,16 @@ class AirDryZoneStatusSensor(AirDryZoneEntity, SensorEntity):
     def native_value(self) -> str | None:
         zone = self.zone_data
         return zone.status if zone else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        zone = self.zone_data
+        if not zone:
+            return {}
+        return {
+            "active_loads_count": zone.active_loads_count,
+            "sessions": [s.as_dict() for s in zone.sessions],
+        }
 
 
 class AirDryZoneEstimateSensor(AirDryZoneEntity, SensorEntity):
@@ -210,6 +228,16 @@ class AirDryZoneProgressSensor(AirDryZoneEntity, SensorEntity):
         zone = self.zone_data
         return zone.progress_pct if zone else None
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        zone = self.zone_data
+        if not zone:
+            return {}
+        return {
+            "active_loads_count": zone.active_loads_count,
+            "sessions": [s.as_dict() for s in zone.sessions],
+        }
+
 
 class AirDryZonePrimaryAdviceSensor(AirDryZoneEntity, SensorEntity):
     """Primary structured drying advice with rich diagnostic attributes."""
@@ -255,7 +283,10 @@ class AirDryZonePrimaryAdviceSensor(AirDryZoneEntity, SensorEntity):
             "max_wind_gust_kmh": zone.max_wind_gust_kmh,
             "exceeds_48h": zone.exceeds_48h,
             "rate_pct_h": zone.rate_pct_h,
-            "calibration_factor": zone.spec.calibration_factor,
+            "calibration_factor": zone.effective_calibration_factor,
+            "manual_calibration_factor": zone.manual_calibration_factor,
+            "auto_calibration_factor": zone.auto_calibration_factor,
+            "auto_calibration_samples": zone.auto_calibration_samples,
         }
 
 

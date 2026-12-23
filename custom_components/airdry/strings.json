@@ -27,7 +27,8 @@
           "update_interval": "Update interval",
           "rain_prob_threshold": "Rain probability threshold",
           "wind_gust_threshold": "Strong wind gust alert threshold",
-          "mold_rh_threshold": "Indoor mold risk humidity threshold"
+          "mold_rh_threshold": "Indoor mold risk humidity threshold",
+          "auto_calibration": "Automatic calibration from finish feedback"
         }
       }
     }

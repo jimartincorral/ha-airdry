@@ -19,6 +19,7 @@ from homeassistant.helpers import selector
 from .const import (
     CONF_AC_ENTITY,
     CONF_AREA_ID,
+    CONF_AUTO_CALIBRATION,
     CONF_CALIBRATION_FACTOR,
     CONF_DEFAULT_LOAD_TYPE,
     CONF_DEHUMIDIFIER_ENTITY,
@@ -41,6 +42,7 @@ from .const import (
     CONF_WIND_GUST_THRESHOLD,
     CONF_WINDOW_SENSORS,
     CONF_ZONE_TYPE,
+    DEFAULT_AUTO_CALIBRATION,
     DEFAULT_CALIBRATION_FACTOR,
     DEFAULT_HUB_NAME,
     DEFAULT_MOLD_RH_THRESHOLD,
@@ -242,6 +244,9 @@ class AirDryOptionsFlow(OptionsFlow):
             CONF_MOLD_RH_THRESHOLD: self.config_entry.options.get(
                 CONF_MOLD_RH_THRESHOLD, DEFAULT_MOLD_RH_THRESHOLD
             ),
+            CONF_AUTO_CALIBRATION: self.config_entry.options.get(
+                CONF_AUTO_CALIBRATION, DEFAULT_AUTO_CALIBRATION
+            ),
         }
         schema = vol.Schema(
             {
@@ -288,6 +293,7 @@ class AirDryOptionsFlow(OptionsFlow):
                         mode=selector.NumberSelectorMode.SLIDER,
                     )
                 ),
+                vol.Required(CONF_AUTO_CALIBRATION): selector.BooleanSelector(),
             }
         )
         return self.async_show_form(

@@ -9,11 +9,18 @@ from datetime import datetime, timedelta
 from .const import (
     DEFAULT_CALIBRATION_FACTOR,
     DEFAULT_RAIN_PROB_THRESHOLD,
+    FEEDBACK_ALREADY_DRY,
+    FEEDBACK_JUST_RIGHT,
+    FEEDBACK_NONE,
+    FEEDBACK_OPTIONS,
+    FEEDBACK_STILL_DAMP,
     LOAD_FACTORS,
     LOAD_NORMAL,
+    MAX_AUTO_CALIBRATION_FACTOR,
     MAX_CALIBRATION_FACTOR,
     MAX_INDOOR_HOURS,
     MAX_SIMULATION_HOURS,
+    MIN_AUTO_CALIBRATION_FACTOR,
     MIN_CALIBRATION_FACTOR,
     RAIN_CONDITIONS,
     SUN_EXPOSURE_FACTORS,
@@ -38,8 +45,8 @@ _FALLING_TOTAL_UNITS = (_FALLING_SPAN / _FALLING_SLOPE) * math.log(1.0 / _FALLIN
 TOTAL_EFFECTIVE_UNITS = _FALLING_START_PCT + _FALLING_TOTAL_UNITS
 
 # Empirical drying model base rates (effective units of a normal load per hour per °C WBD)
-_INDOOR_BASE_COEFF = 1.85
-_OUTDOOR_BASE_COEFF = 1.75
+_INDOOR_BASE_COEFF = 2.05
+_OUTDOOR_BASE_COEFF = 1.95
 _MIN_WBD_INDOOR = 0.4
 _MIN_WBD_OUTDOOR = 0.3
 _MIN_DRY_RATE = 0.8
@@ -128,6 +135,19 @@ class SessionState:
     dry_event_sent: bool = False
     rain_alert_sent: bool = False
     last_primary_advice: str | None = None
+    session_id: str = ""
+    label: str | None = None
+    delivered_units: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class CalibrationUpdateResult:
+    """Outcome of applying censoring-safe finish feedback to zone calibration."""
+
+    applied: bool
+    reason: str
+    old_factor: float
+    new_factor: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +171,11 @@ def clamp(value: float, low: float, high: float) -> float:
 
 def _clamp_calibration(factor: float) -> float:
     return clamp(factor, MIN_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR)
+
+
+def _temp_factor(temp_c: float) -> float:
+    """Gentle diffusivity/vapor-mobility adjustment for temperature (°C)."""
+    return clamp(0.70 + 0.015 * temp_c, 0.55, 1.30)
 
 
 def remaining_effective_units(progress_pct: float) -> float:
@@ -253,6 +278,7 @@ def compute_indoor_rate(
     rate = (
         _INDOOR_BASE_COEFF
         * max(psy.wet_bulb_depression_c, _MIN_WBD_INDOOR)
+        * _temp_factor(cond.temp_c)
         * f_air
         * f_equip
         * f_heat
@@ -284,8 +310,13 @@ def compute_outdoor_rate(
     sun_factor_exp = SUN_EXPOSURE_FACTORS.get(sun_exposure, 1.0)
 
     eff_wind = max(0.0, wind_kmh) * wind_factor_exp
-    f_wind = 1.0 + 0.36 * (min(eff_wind, 30.0) ** 0.6)
-    base = _OUTDOOR_BASE_COEFF * max(psy.wet_bulb_depression_c, _MIN_WBD_OUTDOOR) * f_wind
+    f_wind = 1.0 + 0.14 * (min(eff_wind, 35.0) ** 0.75)
+    base = (
+        _OUTDOOR_BASE_COEFF
+        * max(psy.wet_bulb_depression_c, _MIN_WBD_OUTDOOR)
+        * _temp_factor(temp_c)
+        * f_wind
+    )
 
     if is_raining and zone_type == ZONE_TYPE_OUTDOOR_COVERED:
         if rh >= 96.0:
@@ -341,7 +372,7 @@ def simulate_outdoor_drying(
     bias_t = 0.0
     bias_rh = 0.0
     if forecast:
-        bias_t = clamp(current.temp_c - forecast[0].temp_c, -5.0, 5.0)
+        bias_t = clamp(current.temp_c - forecast[0].temp_c, -6.5, 6.5)
         if forecast[0].rh_pct is not None:
             bias_rh = clamp(current.rh_pct - forecast[0].rh_pct, -25.0, 25.0)
 
@@ -357,7 +388,7 @@ def simulate_outdoor_drying(
         if completed:
             break
 
-        weight = max(0.0, (4.0 - idx) / 4.0)
+        weight = 0.35 + 0.65 * math.exp(-idx / 4.0)
         if idx == 0:
             fp0 = forecast[0] if forecast else None
             pprob_h = fp0.precipitation_probability if fp0 else 0.0
@@ -493,3 +524,66 @@ def advance_progress(
     u_now = remaining_effective_units(progress)
     u_next = max(0.0, u_now - (max(0.0, rate_normal_pct_h) / load_factor) * delta_hours)
     return progress_from_remaining_units(u_next)
+
+
+def compute_delivered_units_step(
+    rate_normal_pct_h: float,
+    load_type: str,
+    delta_minutes: float,
+    is_getting_wet: bool = False,
+) -> float:
+    """Return effective drying units accumulated during delta_minutes."""
+    if delta_minutes <= 0.0 or is_getting_wet:
+        return 0.0
+    return (max(0.0, rate_normal_pct_h) / load_factor_for(load_type)) * (delta_minutes / 60.0)
+
+
+def compute_calibration_update(
+    current_factor: float,
+    delivered_units: float,
+    feedback: str,
+    elapsed_hours: float,
+) -> CalibrationUpdateResult:
+    """Update auto-calibration factor using censoring-safe finish feedback."""
+    cur = clamp(current_factor, MIN_AUTO_CALIBRATION_FACTOR, MAX_AUTO_CALIBRATION_FACTOR)
+    cur_r = round(cur, 3)
+
+    if feedback == FEEDBACK_NONE or feedback not in FEEDBACK_OPTIONS:
+        return CalibrationUpdateResult(False, "no_feedback", cur_r, cur_r)
+
+    if elapsed_hours < 0.5 or delivered_units < 10.0:
+        return CalibrationUpdateResult(False, "session_too_short", cur_r, cur_r)
+
+    ratio = delivered_units / TOTAL_EFFECTIVE_UNITS
+
+    if feedback == FEEDBACK_JUST_RIGHT:
+        implied = clamp(TOTAL_EFFECTIVE_UNITS / delivered_units, 0.55, 1.80)
+        target = cur * implied
+        cand = cur + 0.25 * (target - cur)
+        new_f = clamp(cand, cur * 0.88, cur * 1.12)
+        new_f = clamp(new_f, MIN_AUTO_CALIBRATION_FACTOR, MAX_AUTO_CALIBRATION_FACTOR)
+        return CalibrationUpdateResult(True, "just_right_adjusted", cur_r, round(new_f, 3))
+
+    if feedback == FEEDBACK_ALREADY_DRY:
+        # Left-censored: NEVER decreases factor (user may simply have checked late).
+        if ratio >= 0.88:
+            return CalibrationUpdateResult(False, "consistent_with_model", cur_r, cur_r)
+        implied = min(1.50, TOTAL_EFFECTIVE_UNITS / delivered_units)
+        target = cur * implied
+        cand = cur + 0.20 * (target - cur)
+        new_f = clamp(cand, cur, cur * 1.10)
+        new_f = clamp(new_f, MIN_AUTO_CALIBRATION_FACTOR, MAX_AUTO_CALIBRATION_FACTOR)
+        return CalibrationUpdateResult(True, "already_dry_faster", cur_r, round(new_f, 3))
+
+    if feedback == FEEDBACK_STILL_DAMP:
+        # Right-censored: NEVER increases factor (clothes still need more time).
+        if ratio <= 0.88:
+            return CalibrationUpdateResult(False, "consistent_with_model", cur_r, cur_r)
+        implied = max(0.60, TOTAL_EFFECTIVE_UNITS / (delivered_units * 1.15))
+        target = cur * implied
+        cand = cur + 0.20 * (target - cur)
+        new_f = clamp(cand, cur * 0.90, cur)
+        new_f = clamp(new_f, MIN_AUTO_CALIBRATION_FACTOR, MAX_AUTO_CALIBRATION_FACTOR)
+        return CalibrationUpdateResult(True, "still_damp_slower", cur_r, round(new_f, 3))
+
+    return CalibrationUpdateResult(False, "no_feedback", cur_r, cur_r)
