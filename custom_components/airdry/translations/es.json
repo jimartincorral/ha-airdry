@@ -12,10 +12,22 @@
           "outdoor_humidity_sensor": "Sensor de humedad exterior",
           "heating_schedule_entity": "Horario o sensor binario de calefacción central"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigurar hub de AirDry",
+        "description": "Cambia el proveedor meteorológico y los sensores exteriores. Se conservan tus zonas de secado y las cargas activas.",
+        "data": {
+          "weather_entity": "Entidad meteorológica principal (previsión horaria)",
+          "fallback_weather_entity": "Entidad meteorológica de respaldo",
+          "outdoor_temp_sensor": "Sensor de temperatura exterior",
+          "outdoor_humidity_sensor": "Sensor de humedad exterior",
+          "heating_schedule_entity": "Horario o sensor binario de calefacción central"
+        }
       }
     },
     "abort": {
-      "already_configured": "Este hub de AirDry ya está configurado."
+      "already_configured": "Este hub de AirDry ya está configurado.",
+      "reconfigure_successful": "Hub de AirDry actualizado."
     }
   },
   "options": {

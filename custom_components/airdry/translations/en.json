@@ -12,10 +12,22 @@
           "outdoor_humidity_sensor": "Outdoor humidity sensor",
           "heating_schedule_entity": "Central heating schedule or binary sensor"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure AirDry hub",
+        "description": "Change the weather provider and outdoor reference sensors. Your drying zones and active loads are kept.",
+        "data": {
+          "weather_entity": "Primary weather entity (hourly forecast)",
+          "fallback_weather_entity": "Fallback weather entity",
+          "outdoor_temp_sensor": "Outdoor temperature sensor",
+          "outdoor_humidity_sensor": "Outdoor humidity sensor",
+          "heating_schedule_entity": "Central heating schedule or binary sensor"
+        }
       }
     },
     "abort": {
-      "already_configured": "This AirDry hub is already configured."
+      "already_configured": "This AirDry hub is already configured.",
+      "reconfigure_successful": "AirDry hub updated."
     }
   },
   "options": {

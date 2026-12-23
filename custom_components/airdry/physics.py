@@ -10,6 +10,7 @@ from typing import Any
 from .const import (
     DEFAULT_CALIBRATION_FACTOR,
     DEFAULT_RAIN_PROB_THRESHOLD,
+    DRY_LOAD_RAIN_LOOKAHEAD_HOURS,
     FEEDBACK_ALREADY_DRY,
     FEEDBACK_JUST_RIGHT,
     FEEDBACK_NONE,
@@ -19,6 +20,7 @@ from .const import (
     LOAD_NORMAL,
     MAX_AUTO_CALIBRATION_FACTOR,
     MAX_CALIBRATION_FACTOR,
+    MAX_CALIBRATION_SHARE_ELSEWHERE,
     MAX_INDOOR_HOURS,
     MAX_SIMULATION_HOURS,
     MIN_AUTO_CALIBRATION_FACTOR,
@@ -139,6 +141,8 @@ class SessionState:
     session_id: str = ""
     label: str | None = None
     delivered_units: float = 0.0
+    units_before_move: float = 0.0  # Part of delivered_units from earlier zones
+    rain_clear_since: datetime | None = None  # Not stored; a restart restarts the wait
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +167,13 @@ class OutdoorSimulationResult:
     first_rain_prob: int
     max_wind_gust_kmh: float
     current_rate_pct_h: float
+
+    @property
+    def rain_expected(self) -> bool:
+        """Return whether rain is forecast before the load dries, or soon if it is dry."""
+        if self.first_rain_in_hours is None:
+            return False
+        return not self.completed or self.hours == 0.0 or self.first_rain_in_hours < self.hours
 
 
 def clamp(value: float, low: float, high: float) -> float:
@@ -248,10 +259,9 @@ def compute_indoor_rate(
     psy = compute_psychrometrics(cond.temp_c, cond.rh_pct)
     delta_ah = psy.absolute_humidity_gm3 - cond.outdoor_ah_gm3
 
+    f_air = 1.00
     if cond.window_open:
         f_air = 1.30 if delta_ah > 0.5 else 1.12
-    else:
-        f_air = 1.00
 
     # Combine active drying equipment with a physical cap to avoid runaway estimates
     f_equip = 1.00
@@ -336,6 +346,19 @@ def _solar_from_condition(condition: str) -> float:
     return 0.0
 
 
+def upcoming_forecast(
+    forecast: list[HourlyForecastPoint], now_dt: datetime
+) -> list[HourlyForecastPoint]:
+    """Drop forecast points before the one that covers now_dt."""
+    start = 0
+    for i, point in enumerate(forecast):
+        if point.dt <= now_dt:
+            start = i
+    if start == len(forecast) - 1 and forecast[start].dt <= now_dt - timedelta(hours=1):
+        return []
+    return forecast[start:]
+
+
 def _align_forecast_to_now(
     forecast: list[HourlyForecastPoint],
     ref_now: datetime,
@@ -375,6 +398,30 @@ def _align_forecast_to_now(
     return p0.temp_c, p0.rh_pct, 1.0, p0, forecast[1:]
 
 
+def _is_rain_point(point: HourlyForecastPoint, rain_prob_threshold: float) -> bool:
+    return (
+        point.condition in RAIN_CONDITIONS
+        or point.precipitation_mm > 0.1
+        or point.precipitation_probability >= rain_prob_threshold
+    )
+
+
+def _first_rain_within(
+    forecast: list[HourlyForecastPoint],
+    now_dt: datetime,
+    rain_prob_threshold: float,
+    max_hours: float,
+) -> tuple[int, datetime, int] | None:
+    """Return (hours from now, time, probability) of the first forecast rain."""
+    for point in upcoming_forecast(forecast, now_dt):
+        hours = max(0.0, (point.dt - now_dt).total_seconds() / 3600.0)
+        if hours > max_hours:
+            return None
+        if _is_rain_point(point, rain_prob_threshold):
+            return round(hours), point.dt, round(point.precipitation_probability)
+    return None
+
+
 def simulate_outdoor_drying(
     remaining_units_normal: float,
     current: OutdoorConditions,
@@ -398,13 +445,23 @@ def simulate_outdoor_drying(
     )
 
     if remaining_units_normal <= 0.0:
+        # The load is dry but still outside, so rain can still ruin it
+        if current.is_raining:
+            rain = (0, ref_now, 100)
+        elif zone.zone_type == ZONE_TYPE_OUTDOOR:
+            rain = _first_rain_within(
+                forecast, ref_now, rain_prob_threshold, DRY_LOAD_RAIN_LOOKAHEAD_HOURS
+            )
+        else:
+            rain = None
+        rain_in_hours, rain_at, rain_prob = rain or (None, None, 0)
         return OutdoorSimulationResult(
             hours=0.0,
             completed=True,
             exceeds_48h=False,
-            first_rain_in_hours=0 if current.is_raining else None,
-            first_rain_at=ref_now if current.is_raining else None,
-            first_rain_prob=100 if current.is_raining else 0,
+            first_rain_in_hours=rain_in_hours,
+            first_rain_at=rain_at,
+            first_rain_prob=rain_prob,
             max_wind_gust_kmh=max(current.wind_gust_kmh, current.wind_kmh),
             current_rate_pct_h=current_rate,
         )
@@ -472,11 +529,7 @@ def simulate_outdoor_drying(
                 else _solar_from_condition(fh.condition)
             )
             pprob_h = fh.precipitation_probability
-            is_rain_h = (
-                fh.condition in RAIN_CONDITIONS
-                or fh.precipitation_mm > 0.1
-                or pprob_h >= rain_prob_threshold
-            )
+            is_rain_h = _is_rain_point(fh, rain_prob_threshold)
             rate_h = compute_outdoor_rate(
                 temp_c=t_h,
                 rh_pct=rh_h,
@@ -573,12 +626,40 @@ def compute_delivered_units_step(
     rate_normal_pct_h: float,
     load_type: str,
     delta_minutes: float,
-    is_getting_wet: bool = False,
 ) -> float:
     """Return effective drying units accumulated during delta_minutes."""
-    if delta_minutes <= 0.0 or is_getting_wet:
+    if delta_minutes <= 0.0:
         return 0.0
     return (max(0.0, rate_normal_pct_h) / load_factor_for(load_type)) * (delta_minutes / 60.0)
+
+
+def advance_session(
+    session: SessionState,
+    rate_normal_pct_h: float,
+    delta_minutes: float,
+    is_getting_wet: bool = False,
+) -> None:
+    """Apply delta_minutes of drying, or of rain on the load, to a session."""
+    session.progress_pct = advance_progress(
+        session.progress_pct,
+        rate_normal_pct_h,
+        session.load_type,
+        delta_minutes,
+        is_getting_wet=is_getting_wet,
+    )
+    if not is_getting_wet:
+        session.delivered_units += compute_delivered_units_step(
+            rate_normal_pct_h, session.load_type, delta_minutes
+        )
+        return
+    # Rain undid part of the drying. Calibration must not count that part, and the
+    # load has to dry, and be announced as dry, again.
+    session.delivered_units = TOTAL_EFFECTIVE_UNITS - remaining_effective_units(
+        session.progress_pct
+    )
+    session.units_before_move = min(session.units_before_move, session.delivered_units)
+    if session.progress_pct < 100.0:
+        session.dry_event_sent = False
 
 
 def compute_calibration_update(
@@ -586,8 +667,13 @@ def compute_calibration_update(
     delivered_units: float,
     feedback: str,
     elapsed_hours: float,
+    units_elsewhere: float = 0.0,
 ) -> CalibrationUpdateResult:
-    """Update auto-calibration factor using censoring-safe finish feedback."""
+    """Update auto-calibration factor using censoring-safe finish feedback.
+
+    units_elsewhere is the part of delivered_units from other zones. Feedback on a
+    load that dried substantially elsewhere says little about this zone.
+    """
     cur = clamp(current_factor, MIN_AUTO_CALIBRATION_FACTOR, MAX_AUTO_CALIBRATION_FACTOR)
     cur_r = round(cur, 3)
 
@@ -596,6 +682,9 @@ def compute_calibration_update(
 
     if elapsed_hours < 0.5 or delivered_units < 10.0:
         return CalibrationUpdateResult(False, "session_too_short", cur_r, cur_r)
+
+    if units_elsewhere > delivered_units * MAX_CALIBRATION_SHARE_ELSEWHERE:
+        return CalibrationUpdateResult(False, "dried_in_several_zones", cur_r, cur_r)
 
     ratio = delivered_units / TOTAL_EFFECTIVE_UNITS
 
@@ -777,11 +866,7 @@ def build_outdoor_schedule(
                 if fh.uv_index is not None
                 else _solar_from_condition(fh.condition)
             )
-            is_rain_h = (
-                fh.condition in RAIN_CONDITIONS
-                or fh.precipitation_mm > 0.1
-                or fh.precipitation_probability >= rain_prob_threshold
-            )
+            is_rain_h = _is_rain_point(fh, rain_prob_threshold)
             rate_h = compute_outdoor_rate(
                 temp_c=t_h,
                 rh_pct=rh_h,
@@ -1134,11 +1219,7 @@ def compute_move_alternative_outdoor(
         now_dt=now_dt,
     )
     alt_hours = round(sim.hours, 1)
-    rain_soon = (
-        not dst_current.is_raining
-        and sim.first_rain_in_hours is not None
-        and (not sim.completed or sim.first_rain_in_hours < sim.hours)
-    )
+    rain_soon = not dst_current.is_raining and sim.rain_expected
     alt_rain_risk = (
         dst_current.is_raining or rain_soon
     ) and dst_spec.zone_type == ZONE_TYPE_OUTDOOR
