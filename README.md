@@ -112,8 +112,10 @@ After creating the hub, click **Add drying zone** to add any number of zones:
 
 Import from `blueprints/automation/airdry/` (or via GitHub URL once published):
 
-- **Mobile App Drying Flow:** `blueprints/automation/airdry/mobile_app_drying_flow.yaml`
-- **Telegram Interactive Drying Flow:** `blueprints/automation/airdry/telegram_drying_flow.yaml` (supports optional silent live updates to the active status message via an `input_text` helper).
+- **Mobile App Drying Flow:** `blueprints/automation/airdry/mobile_app_drying_flow.yaml`. Asks where you hung the laundry when the washer finishes, and how dry it was when you collect it. Create one automation per phone. Any phone can answer, and the question then disappears from the others.
+- **Telegram Interactive Drying Flow:** `blueprints/automation/airdry/telegram_drying_flow.yaml`. Requires Home Assistant 2026.3 or later. Offers all your AirDry zones automatically, and can optionally ask where you hung the laundry when the washer finishes. Create an `input_text` helper to have the active status message update itself.
+
+To get blueprint changes, re-import the blueprint in **Settings → Automations & scenes → Blueprints**. Your automations keep their settings.
 
 ---
 

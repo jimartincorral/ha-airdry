@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import shutil
 from datetime import timedelta
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -16,6 +19,7 @@ from custom_components.airdry.const import DOMAIN
 from custom_components.airdry.coordinator import AirDryCoordinator, ZoneRuntimeData
 
 WEATHER = "weather.home"
+BLUEPRINTS = Path(__file__).parents[2] / "blueprints" / "automation" / "airdry"
 
 
 class FakeWeather:
@@ -162,3 +166,42 @@ async def advance_until_dry(
             return
         await advance(hass, freezer, entry, 10)
     raise AssertionError(f"{name} never dried")
+
+
+async def settle(hass: HomeAssistant) -> None:
+    """Wait for automations, including ones triggered by the actions of others.
+
+    Event triggers run in the next loop iteration, which async_block_till_done
+    doesn't wait for.
+    """
+    for _ in range(4):
+        await hass.async_block_till_done()
+
+
+async def setup_blueprint(
+    hass: HomeAssistant, config_dir: Path, file_name: str, *inputs: dict[str, Any]
+) -> list[str]:
+    """Create one automation per set of inputs from a blueprint in this repository."""
+    folder = config_dir / "blueprints" / "automation" / "airdry"
+    folder.mkdir(parents=True, exist_ok=True)
+    shutil.copy(BLUEPRINTS / file_name, folder)
+    hass.config.config_dir = str(config_dir)
+    assert await async_setup_component(
+        hass,
+        "automation",
+        {
+            "automation": [
+                {
+                    "id": f"airdry_{number}",
+                    "alias": f"AirDry {number}",
+                    "use_blueprint": {"path": f"airdry/{file_name}", "input": values},
+                }
+                for number, values in enumerate(inputs, 1)
+            ]
+        },
+    )
+    await hass.async_block_till_done()
+    entity_ids = [f"automation.airdry_{number}" for number in range(1, len(inputs) + 1)]
+    for entity_id in entity_ids:
+        assert (state := hass.states.get(entity_id)) and state.state == "on"
+    return entity_ids
