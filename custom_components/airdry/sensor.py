@@ -59,6 +59,7 @@ class AirDryBestZoneSensor(AirDryHubEntity, SensorEntity):
 
     _attr_translation_key = "best_drying_zone"
     _attr_icon = "mdi:tshirt-crew-outline"
+    _unrecorded_attributes = frozenset({"zones"})
 
     def __init__(self, coordinator: AirDryCoordinator) -> None:
         super().__init__(coordinator, "best_drying_zone")
@@ -100,6 +101,7 @@ class AirDryActiveSessionsSensor(AirDryHubEntity, SensorEntity):
     _attr_translation_key = "active_sessions"
     _attr_icon = "mdi:washing-machine"
     _attr_state_class = SensorStateClass.MEASUREMENT
+    _unrecorded_attributes = frozenset({"sessions"})
 
     def __init__(self, coordinator: AirDryCoordinator) -> None:
         super().__init__(coordinator, "active_sessions")
@@ -126,6 +128,7 @@ class AirDryZoneStatusSensor(AirDryZoneEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = list(ZONE_STATUSES)
     _attr_icon = "mdi:tshirt-crew"
+    _unrecorded_attributes = frozenset({"sessions"})
 
     def __init__(self, coordinator: AirDryCoordinator, zone_id: str) -> None:
         super().__init__(coordinator, zone_id, "status")
@@ -254,6 +257,7 @@ class AirDryZoneProgressSensor(AirDryZoneEntity, SensorEntity):
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_suggested_display_precision = 1
     _attr_icon = "mdi:progress-clock"
+    _unrecorded_attributes = frozenset({"sessions"})
 
     def __init__(self, coordinator: AirDryCoordinator, zone_id: str) -> None:
         super().__init__(coordinator, zone_id, "drying_progress")
@@ -281,6 +285,7 @@ class AirDryZonePrimaryAdviceSensor(AirDryZoneEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = list(ALL_ADVICE_CODES)
     _attr_icon = "mdi:lightbulb-on-outline"
+    _unrecorded_attributes = frozenset({"advice_items", "actionable_suggestions"})
 
     def __init__(self, coordinator: AirDryCoordinator, zone_id: str) -> None:
         super().__init__(coordinator, zone_id, "primary_advice")

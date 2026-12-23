@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import itertools
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, tzinfo
-from typing import Any
+from typing import Any, NamedTuple
 
 from .const import (
     DEFAULT_CALIBRATION_FACTOR,
@@ -424,6 +426,143 @@ def _first_rain_within(
     return None
 
 
+def _outdoor_rate(
+    zone: ZoneSpec,
+    *,
+    temp_c: float,
+    rh_pct: float,
+    wind_kmh: float,
+    uv_index: float,
+    is_raining: bool,
+) -> float:
+    return compute_outdoor_rate(
+        temp_c=temp_c,
+        rh_pct=rh_pct,
+        wind_kmh=wind_kmh,
+        uv_index=uv_index,
+        is_raining=is_raining,
+        zone_type=zone.zone_type,
+        wind_exposure=zone.wind_exposure,
+        sun_exposure=zone.sun_exposure,
+        calibration_factor=zone.calibration_factor,
+    )
+
+
+def _current_outdoor_rate(
+    current: OutdoorConditions, zone: ZoneSpec, is_raining: bool | None = None
+) -> float:
+    return _outdoor_rate(
+        zone,
+        temp_c=current.temp_c,
+        rh_pct=current.rh_pct,
+        wind_kmh=current.wind_kmh,
+        uv_index=current.uv_index,
+        is_raining=current.is_raining if is_raining is None else is_raining,
+    )
+
+
+class _OutdoorStep(NamedTuple):
+    """One hour, or the rest of the current one, in an outdoor zone."""
+
+    start: datetime
+    hours: float
+    rate_pct_h: float
+    is_rain: bool
+    rain_prob: float
+    forecast_dt: datetime  # Start of the forecast hour
+    gust_kmh: float
+
+
+def _outdoor_steps(
+    current: OutdoorConditions,
+    forecast: list[HourlyForecastPoint],
+    zone: ZoneSpec,
+    rain_prob_threshold: float,
+    now_dt: datetime,
+) -> Iterator[_OutdoorStep]:
+    """Yield the next 48 hours, correcting the forecast by how far off it is now.
+
+    Hours without a forecast repeat the current conditions without sun or rain.
+    """
+    fc_now_temp, fc_now_rh, first_step_hours, current_fp, future_points = _align_forecast_to_now(
+        forecast, now_dt
+    )
+    bias_t = clamp(current.temp_c - fc_now_temp, -6.5, 6.5) if fc_now_temp is not None else 0.0
+    bias_rh = clamp(current.rh_pct - fc_now_rh, -25.0, 25.0) if fc_now_rh is not None else 0.0
+    current_gust = max(current.wind_gust_kmh, current.wind_kmh)
+
+    # The current weather state is known, so this hour's forecast condition isn't used
+    is_rain = current.is_raining or (
+        current_fp is not None
+        and (
+            current_fp.precipitation_mm > 0.1
+            or current_fp.precipitation_probability >= rain_prob_threshold
+        )
+    )
+    yield _OutdoorStep(
+        start=now_dt,
+        hours=first_step_hours,
+        rate_pct_h=_current_outdoor_rate(current, zone, is_rain),
+        is_rain=is_rain,
+        rain_prob=(
+            100.0
+            if current.is_raining
+            else current_fp.precipitation_probability
+            if current_fp
+            else 0.0
+        ),
+        forecast_dt=current_fp.dt if current_fp else now_dt,
+        gust_kmh=current_gust,
+    )
+
+    elapsed_hours = first_step_hours
+    for point in itertools.chain(future_points, itertools.repeat(None)):
+        step_h = min(1.0, float(MAX_SIMULATION_HOURS) - elapsed_hours)
+        if step_h <= 0.0:
+            return
+        if point is None:
+            start = now_dt + timedelta(hours=elapsed_hours)
+            yield _OutdoorStep(
+                start=start,
+                hours=step_h,
+                rate_pct_h=_current_outdoor_rate(
+                    replace(current, uv_index=0.0, is_raining=False), zone
+                ),
+                is_rain=False,
+                rain_prob=0.0,
+                forecast_dt=start,
+                gust_kmh=current_gust,
+            )
+        else:
+            weight = 0.35 + 0.65 * math.exp(-elapsed_hours / 4.0)
+            rh_base = point.rh_pct if point.rh_pct is not None else current.rh_pct
+            wind = max(0.0, point.wind_kmh)
+            is_rain = _is_rain_point(point, rain_prob_threshold)
+            yield _OutdoorStep(
+                start=point.dt,
+                hours=step_h,
+                rate_pct_h=_outdoor_rate(
+                    zone,
+                    temp_c=point.temp_c + bias_t * weight,
+                    rh_pct=clamp(rh_base + bias_rh * weight, 10.0, 100.0),
+                    wind_kmh=wind,
+                    uv_index=(
+                        max(0.0, point.uv_index)
+                        if point.uv_index is not None
+                        else _solar_from_condition(point.condition)
+                    ),
+                    is_raining=is_rain,
+                ),
+                is_rain=is_rain,
+                rain_prob=point.precipitation_probability,
+                forecast_dt=point.dt,
+                gust_kmh=max(
+                    wind, point.wind_gust_kmh if point.wind_gust_kmh is not None else wind
+                ),
+            )
+        elapsed_hours += step_h
+
+
 def simulate_outdoor_drying(
     remaining_units_normal: float,
     current: OutdoorConditions,
@@ -437,17 +576,8 @@ def simulate_outdoor_drying(
     If the load needs longer, the rest is estimated at the average rate of those hours.
     """
     ref_now = now_dt or (forecast[0].dt if forecast else datetime.now().astimezone())
-    current_rate = compute_outdoor_rate(
-        temp_c=current.temp_c,
-        rh_pct=current.rh_pct,
-        wind_kmh=current.wind_kmh,
-        uv_index=current.uv_index,
-        is_raining=current.is_raining,
-        zone_type=zone.zone_type,
-        wind_exposure=zone.wind_exposure,
-        sun_exposure=zone.sun_exposure,
-        calibration_factor=zone.calibration_factor,
-    )
+    current_rate = _current_outdoor_rate(current, zone)
+    max_gust = max(current.wind_gust_kmh, current.wind_kmh)
 
     if remaining_units_normal <= 0.0:
         # The load is dry but still outside, so rain can still ruin it
@@ -467,15 +597,9 @@ def simulate_outdoor_drying(
             first_rain_in_hours=rain_in_hours,
             first_rain_at=rain_at,
             first_rain_prob=rain_prob,
-            max_wind_gust_kmh=max(current.wind_gust_kmh, current.wind_kmh),
+            max_wind_gust_kmh=max_gust,
             current_rate_pct_h=current_rate,
         )
-
-    fc_now_temp, fc_now_rh, first_step_hours, current_fp, future_points = _align_forecast_to_now(
-        forecast, ref_now
-    )
-    bias_t = clamp(current.temp_c - fc_now_temp, -6.5, 6.5) if fc_now_temp is not None else 0.0
-    bias_rh = clamp(current.rh_pct - fc_now_rh, -25.0, 25.0) if fc_now_rh is not None else 0.0
 
     rem = remaining_units_normal
     elapsed_hours = 0.0
@@ -483,103 +607,20 @@ def simulate_outdoor_drying(
     first_rain_in_hours: int | None = None
     first_rain_at: datetime | None = None
     first_rain_prob = 0
-    max_gust = max(current.wind_gust_kmh, current.wind_kmh)
 
-    for step_idx in range(MAX_SIMULATION_HOURS + 1):
-        if completed or elapsed_hours >= float(MAX_SIMULATION_HOURS):
-            break
-
-        step_h = first_step_hours if step_idx == 0 else 1.0
-        step_h = min(step_h, float(MAX_SIMULATION_HOURS) - elapsed_hours)
-        if step_h <= 0.0:
-            break
-
-        weight = 0.35 + 0.65 * math.exp(-elapsed_hours / 4.0)
-        if step_idx == 0:
-            pprob_h = current_fp.precipitation_probability if current_fp else 0.0
-            prec_h = current_fp.precipitation_mm if current_fp else 0.0
-            is_rain_h = (
-                current.is_raining
-                or prec_h > 0.1
-                or pprob_h >= rain_prob_threshold
-            )
-            dt_h = current_fp.dt if current_fp else ref_now
-            gust_h = max(current.wind_gust_kmh, current.wind_kmh)
-            rate_h = (
-                compute_outdoor_rate(
-                    temp_c=current.temp_c,
-                    rh_pct=current.rh_pct,
-                    wind_kmh=current.wind_kmh,
-                    uv_index=current.uv_index,
-                    is_raining=is_rain_h,
-                    zone_type=zone.zone_type,
-                    wind_exposure=zone.wind_exposure,
-                    sun_exposure=zone.sun_exposure,
-                    calibration_factor=zone.calibration_factor,
-                )
-                if is_rain_h != current.is_raining
-                else current_rate
-            )
-        elif step_idx - 1 < len(future_points):
-            fh = future_points[step_idx - 1]
-            dt_h = fh.dt
-            t_h = fh.temp_c + bias_t * weight
-            rh_base = fh.rh_pct if fh.rh_pct is not None else current.rh_pct
-            rh_h = clamp(rh_base + bias_rh * weight, 10.0, 100.0)
-            wind_h = max(0.0, fh.wind_kmh)
-            gust_h = max(wind_h, fh.wind_gust_kmh if fh.wind_gust_kmh is not None else wind_h)
-            uv_h = (
-                max(0.0, fh.uv_index)
-                if fh.uv_index is not None
-                else _solar_from_condition(fh.condition)
-            )
-            pprob_h = fh.precipitation_probability
-            is_rain_h = _is_rain_point(fh, rain_prob_threshold)
-            rate_h = compute_outdoor_rate(
-                temp_c=t_h,
-                rh_pct=rh_h,
-                wind_kmh=wind_h,
-                uv_index=uv_h,
-                is_raining=is_rain_h,
-                zone_type=zone.zone_type,
-                wind_exposure=zone.wind_exposure,
-                sun_exposure=zone.sun_exposure,
-                calibration_factor=zone.calibration_factor,
-            )
-        else:
-            dt_h = ref_now + timedelta(hours=elapsed_hours)
-            gust_h = max(current.wind_gust_kmh, current.wind_kmh)
-            pprob_h = 0.0
-            is_rain_h = False
-            rate_h = compute_outdoor_rate(
-                temp_c=current.temp_c,
-                rh_pct=current.rh_pct,
-                wind_kmh=current.wind_kmh,
-                uv_index=0.0,
-                is_raining=False,
-                zone_type=zone.zone_type,
-                wind_exposure=zone.wind_exposure,
-                sun_exposure=zone.sun_exposure,
-                calibration_factor=zone.calibration_factor,
-            )
-
-        if gust_h > max_gust:
-            max_gust = gust_h
-
-        if is_rain_h and first_rain_in_hours is None:
+    for step in _outdoor_steps(current, forecast, zone, rain_prob_threshold, ref_now):
+        max_gust = max(max_gust, step.gust_kmh)
+        if step.is_rain and first_rain_in_hours is None:
             first_rain_in_hours = round(elapsed_hours)
-            first_rain_at = dt_h
-            first_rain_prob = round(pprob_h if not (step_idx == 0 and current.is_raining) else 100.0)
-
-        if rate_h <= 0.0:
-            elapsed_hours += step_h
-        elif rem <= rate_h * step_h:
-            elapsed_hours += rem / rate_h
-            rem = 0.0
-            completed = True
-        else:
-            rem -= rate_h * step_h
-            elapsed_hours += step_h
+            first_rain_at = step.forecast_dt
+            first_rain_prob = round(step.rain_prob)
+        if step.rate_pct_h > 0.0:
+            if rem <= step.rate_pct_h * step.hours:
+                elapsed_hours += rem / step.rate_pct_h
+                completed = True
+                break
+            rem -= step.rate_pct_h * step.hours
+        elapsed_hours += step.hours
 
     return OutdoorSimulationResult(
         hours=(
@@ -841,95 +882,10 @@ def build_outdoor_schedule(
     now_dt: datetime,
 ) -> list[ScheduleSlot]:
     """Build time-aligned (slot_dt, step_h, rate_pct_h, is_rain) slots for an outdoor zone."""
-    current_rate = compute_outdoor_rate(
-        temp_c=current.temp_c,
-        rh_pct=current.rh_pct,
-        wind_kmh=current.wind_kmh,
-        uv_index=current.uv_index,
-        is_raining=current.is_raining,
-        zone_type=zone.zone_type,
-        wind_exposure=zone.wind_exposure,
-        sun_exposure=zone.sun_exposure,
-        calibration_factor=zone.calibration_factor,
-    )
-    fc_now_temp, fc_now_rh, first_step_hours, current_fp, future_points = _align_forecast_to_now(
-        forecast, now_dt
-    )
-    bias_t = clamp(current.temp_c - fc_now_temp, -6.5, 6.5) if fc_now_temp is not None else 0.0
-    bias_rh = clamp(current.rh_pct - fc_now_rh, -25.0, 25.0) if fc_now_rh is not None else 0.0
-
-    slots: list[ScheduleSlot] = []
-    elapsed_hours = 0.0
-    for step_idx in range(MAX_SIMULATION_HOURS + 1):
-        if elapsed_hours >= float(MAX_SIMULATION_HOURS):
-            break
-        step_h = first_step_hours if step_idx == 0 else 1.0
-        step_h = min(step_h, float(MAX_SIMULATION_HOURS) - elapsed_hours)
-        if step_h <= 0.0:
-            break
-        weight = 0.35 + 0.65 * math.exp(-elapsed_hours / 4.0)
-        if step_idx == 0:
-            pprob_h = current_fp.precipitation_probability if current_fp else 0.0
-            prec_h = current_fp.precipitation_mm if current_fp else 0.0
-            is_rain_h = (
-                current.is_raining or prec_h > 0.1 or pprob_h >= rain_prob_threshold
-            )
-            slot_dt = now_dt
-            rate_h = (
-                compute_outdoor_rate(
-                    temp_c=current.temp_c,
-                    rh_pct=current.rh_pct,
-                    wind_kmh=current.wind_kmh,
-                    uv_index=current.uv_index,
-                    is_raining=is_rain_h,
-                    zone_type=zone.zone_type,
-                    wind_exposure=zone.wind_exposure,
-                    sun_exposure=zone.sun_exposure,
-                    calibration_factor=zone.calibration_factor,
-                )
-                if is_rain_h != current.is_raining
-                else current_rate
-            )
-        elif step_idx - 1 < len(future_points):
-            fh = future_points[step_idx - 1]
-            slot_dt = fh.dt
-            t_h = fh.temp_c + bias_t * weight
-            rh_base = fh.rh_pct if fh.rh_pct is not None else current.rh_pct
-            rh_h = clamp(rh_base + bias_rh * weight, 10.0, 100.0)
-            uv_h = (
-                max(0.0, fh.uv_index)
-                if fh.uv_index is not None
-                else _solar_from_condition(fh.condition)
-            )
-            is_rain_h = _is_rain_point(fh, rain_prob_threshold)
-            rate_h = compute_outdoor_rate(
-                temp_c=t_h,
-                rh_pct=rh_h,
-                wind_kmh=max(0.0, fh.wind_kmh),
-                uv_index=uv_h,
-                is_raining=is_rain_h,
-                zone_type=zone.zone_type,
-                wind_exposure=zone.wind_exposure,
-                sun_exposure=zone.sun_exposure,
-                calibration_factor=zone.calibration_factor,
-            )
-        else:
-            slot_dt = now_dt + timedelta(hours=elapsed_hours)
-            is_rain_h = False
-            rate_h = compute_outdoor_rate(
-                temp_c=current.temp_c,
-                rh_pct=current.rh_pct,
-                wind_kmh=current.wind_kmh,
-                uv_index=0.0,
-                is_raining=False,
-                zone_type=zone.zone_type,
-                wind_exposure=zone.wind_exposure,
-                sun_exposure=zone.sun_exposure,
-                calibration_factor=zone.calibration_factor,
-            )
-        slots.append((slot_dt, step_h, rate_h, is_rain_h))
-        elapsed_hours += step_h
-    return slots
+    return [
+        (step.start, step.hours, step.rate_pct_h, step.is_rain)
+        for step in _outdoor_steps(current, forecast, zone, rain_prob_threshold, now_dt)
+    ]
 
 
 def _indoor_grid(now_dt: datetime) -> list[tuple[datetime, float]]:

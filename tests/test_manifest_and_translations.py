@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from tests._loader import load_airdry_modules
 
 const, _, _ = load_airdry_modules()
@@ -69,7 +71,6 @@ class TestRepositoryIntegrity(unittest.TestCase):
         en = json.loads((COMPONENT_DIR / "translations" / "en.json").read_text(encoding="utf-8"))
         es = json.loads((COMPONENT_DIR / "translations" / "es.json").read_text(encoding="utf-8"))
 
-        self.assertNotIn("services", strings)
         self.assertEqual(strings, en)
         self.assertEqual(_flatten_keys(strings), _flatten_keys(es))
 
@@ -84,6 +85,42 @@ class TestRepositoryIntegrity(unittest.TestCase):
         subentry_cfg = strings["config_subentries"]["zone"]
         self.assertIn("entry_type", subentry_cfg)
         self.assertIn("user", subentry_cfg["initiate_flow"])
+
+    def test_actions_have_translated_texts(self) -> None:
+        """Every action, field, and choice in services.yaml needs a text."""
+        strings = json.loads((COMPONENT_DIR / "strings.json").read_text(encoding="utf-8"))
+        services = yaml.safe_load((COMPONENT_DIR / "services.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(set(services), set(strings["services"]))
+        for name, service in services.items():
+            fields = strings["services"][name]["fields"]
+            self.assertEqual(set(service["fields"]), set(fields), name)
+            for field_name, field in service["fields"].items():
+                if select := field["selector"].get("select"):
+                    options = strings["selector"][select["translation_key"]]["options"]
+                    self.assertEqual(set(select["options"]), set(options), field_name)
+
+    def test_errors_have_translated_texts(self) -> None:
+        """The errors in the code and in the translations have to match."""
+        used: dict[str, set[str]] = {}
+        for path in COMPONENT_DIR.glob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id in ("action_error", "input_error")
+                ):
+                    key = ast.literal_eval(node.args[0])
+                    placeholders = {keyword.arg for keyword in node.keywords}
+                    self.assertEqual(used.setdefault(key, placeholders), placeholders, key)
+        for lang in ("en", "es"):
+            data = json.loads(
+                (COMPONENT_DIR / "translations" / f"{lang}.json").read_text(encoding="utf-8")
+            )
+            translated = {
+                key: set(re.findall(r"{(\w+)}", error["message"]))
+                for key, error in data["exceptions"].items()
+            }
+            self.assertEqual(used, translated, lang)
 
     def test_blueprints_follow_best_practices(self) -> None:
         # telegram_bot.send_message accepts chat_id since Home Assistant 2026.3
