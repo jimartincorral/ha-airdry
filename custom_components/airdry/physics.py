@@ -336,6 +336,45 @@ def _solar_from_condition(condition: str) -> float:
     return 0.0
 
 
+def _align_forecast_to_now(
+    forecast: list[HourlyForecastPoint],
+    ref_now: datetime,
+) -> tuple[float | None, float | None, float, HourlyForecastPoint | None, list[HourlyForecastPoint]]:
+    """Interpolate forecast to ref_now and return (temp, rh, first_step_hours, current_fp, future_points)."""
+    if not forecast:
+        return None, None, 1.0, None, []
+
+    base_idx: int | None = None
+    for i, point in enumerate(forecast):
+        if point.dt <= ref_now:
+            base_idx = i
+        else:
+            break
+
+    if base_idx is not None:
+        p0 = forecast[base_idx]
+        if base_idx + 1 < len(forecast):
+            p1 = forecast[base_idx + 1]
+            span_s = (p1.dt - p0.dt).total_seconds()
+            if span_s > 0.0:
+                frac = clamp((ref_now - p0.dt).total_seconds() / span_s, 0.0, 1.0)
+                fc_now_temp = p0.temp_c + frac * (p1.temp_c - p0.temp_c)
+                if p0.rh_pct is not None and p1.rh_pct is not None:
+                    fc_now_rh: float | None = p0.rh_pct + frac * (p1.rh_pct - p0.rh_pct)
+                else:
+                    fc_now_rh = p0.rh_pct if p0.rh_pct is not None else p1.rh_pct
+                first_step_hours = clamp((p1.dt - ref_now).total_seconds() / 3600.0, 1.0 / 60.0, 1.0)
+                return fc_now_temp, fc_now_rh, first_step_hours, p0, forecast[base_idx + 1 :]
+            return p0.temp_c, p0.rh_pct, 1.0, p0, forecast[base_idx + 1 :]
+        return p0.temp_c, p0.rh_pct, 1.0, p0, []
+
+    p0 = forecast[0]
+    gap_h = (p0.dt - ref_now).total_seconds() / 3600.0
+    if gap_h <= 1.5:
+        return p0.temp_c, p0.rh_pct, clamp(gap_h, 1.0 / 60.0, 1.0), p0, forecast
+    return p0.temp_c, p0.rh_pct, 1.0, p0, forecast[1:]
+
+
 def simulate_outdoor_drying(
     remaining_units_normal: float,
     current: OutdoorConditions,
@@ -370,12 +409,11 @@ def simulate_outdoor_drying(
             current_rate_pct_h=current_rate,
         )
 
-    bias_t = 0.0
-    bias_rh = 0.0
-    if forecast:
-        bias_t = clamp(current.temp_c - forecast[0].temp_c, -6.5, 6.5)
-        if forecast[0].rh_pct is not None:
-            bias_rh = clamp(current.rh_pct - forecast[0].rh_pct, -25.0, 25.0)
+    fc_now_temp, fc_now_rh, first_step_hours, current_fp, future_points = _align_forecast_to_now(
+        forecast, ref_now
+    )
+    bias_t = clamp(current.temp_c - fc_now_temp, -6.5, 6.5) if fc_now_temp is not None else 0.0
+    bias_rh = clamp(current.rh_pct - fc_now_rh, -25.0, 25.0) if fc_now_rh is not None else 0.0
 
     rem = remaining_units_normal
     elapsed_hours = 0.0
@@ -385,21 +423,25 @@ def simulate_outdoor_drying(
     first_rain_prob = 0
     max_gust = max(current.wind_gust_kmh, current.wind_kmh)
 
-    for idx in range(MAX_SIMULATION_HOURS):
-        if completed:
+    for step_idx in range(MAX_SIMULATION_HOURS + 1):
+        if completed or elapsed_hours >= float(MAX_SIMULATION_HOURS):
             break
 
-        weight = 0.35 + 0.65 * math.exp(-idx / 4.0)
-        if idx == 0:
-            fp0 = forecast[0] if forecast else None
-            pprob_h = fp0.precipitation_probability if fp0 else 0.0
-            prec_h = fp0.precipitation_mm if fp0 else 0.0
+        step_h = first_step_hours if step_idx == 0 else 1.0
+        step_h = min(step_h, float(MAX_SIMULATION_HOURS) - elapsed_hours)
+        if step_h <= 0.0:
+            break
+
+        weight = 0.35 + 0.65 * math.exp(-elapsed_hours / 4.0)
+        if step_idx == 0:
+            pprob_h = current_fp.precipitation_probability if current_fp else 0.0
+            prec_h = current_fp.precipitation_mm if current_fp else 0.0
             is_rain_h = (
                 current.is_raining
                 or prec_h > 0.1
                 or pprob_h >= rain_prob_threshold
             )
-            dt_h = fp0.dt if fp0 else ref_now
+            dt_h = current_fp.dt if current_fp else ref_now
             gust_h = max(current.wind_gust_kmh, current.wind_kmh)
             rate_h = (
                 compute_outdoor_rate(
@@ -416,8 +458,8 @@ def simulate_outdoor_drying(
                 if is_rain_h != current.is_raining
                 else current_rate
             )
-        elif idx < len(forecast):
-            fh = forecast[idx]
+        elif step_idx - 1 < len(future_points):
+            fh = future_points[step_idx - 1]
             dt_h = fh.dt
             t_h = fh.temp_c + bias_t * weight
             rh_base = fh.rh_pct if fh.rh_pct is not None else current.rh_pct
@@ -447,7 +489,7 @@ def simulate_outdoor_drying(
                 calibration_factor=zone.calibration_factor,
             )
         else:
-            dt_h = ref_now + timedelta(hours=idx)
+            dt_h = ref_now + timedelta(hours=elapsed_hours)
             gust_h = max(current.wind_gust_kmh, current.wind_kmh)
             pprob_h = 0.0
             is_rain_h = False
@@ -467,19 +509,19 @@ def simulate_outdoor_drying(
             max_gust = gust_h
 
         if is_rain_h and first_rain_in_hours is None:
-            first_rain_in_hours = idx
+            first_rain_in_hours = round(elapsed_hours)
             first_rain_at = dt_h
-            first_rain_prob = round(pprob_h if not (idx == 0 and current.is_raining) else 100.0)
+            first_rain_prob = round(pprob_h if not (step_idx == 0 and current.is_raining) else 100.0)
 
         if rate_h <= 0.0:
-            elapsed_hours += 1.0
-        elif rem <= rate_h:
+            elapsed_hours += step_h
+        elif rem <= rate_h * step_h:
             elapsed_hours += rem / rate_h
             rem = 0.0
             completed = True
         else:
-            rem -= rate_h
-            elapsed_hours += 1.0
+            rem -= rate_h * step_h
+            elapsed_hours += step_h
 
     return OutdoorSimulationResult(
         hours=min(float(MAX_SIMULATION_HOURS), elapsed_hours),

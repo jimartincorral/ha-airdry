@@ -156,6 +156,12 @@ class AirDryZoneEstimateSensor(AirDryZoneEntity, SensorEntity):
         super().__init__(coordinator, zone_id, "drying_time_estimate")
 
     @property
+    def available(self) -> bool:
+        """Return True if coordinator, zone snapshot, and required sensors are ready."""
+        zone = self.zone_data
+        return super().available and zone is not None and zone.available
+
+    @property
     def native_value(self) -> float | None:
         zone = self.zone_data
         return zone.estimate_normal_hours if zone else None
@@ -176,7 +182,12 @@ class AirDryZoneTimeRemainingSensor(AirDryZoneEntity, SensorEntity):
     @property
     def available(self) -> bool:
         zone = self.zone_data
-        return super().available and zone is not None and zone.session_active
+        return (
+            super().available
+            and zone is not None
+            and zone.available
+            and zone.session_active
+        )
 
     @property
     def native_value(self) -> float | None:
@@ -200,6 +211,7 @@ class AirDryZoneEstimatedReadySensor(AirDryZoneEntity, SensorEntity):
         return (
             super().available
             and zone is not None
+            and zone.available
             and zone.session_active
             and zone.progress_pct < 100.0
             and zone.estimated_ready is not None
@@ -306,6 +318,11 @@ class AirDryZoneVpdSensor(AirDryZoneEntity, SensorEntity):
         super().__init__(coordinator, zone_id, "vpd")
 
     @property
+    def available(self) -> bool:
+        zone = self.zone_data
+        return super().available and zone is not None and zone.available
+
+    @property
     def native_value(self) -> float | None:
         zone = self.zone_data
         return round(zone.psychrometrics.vpd_kpa, 2) if zone else None
@@ -324,6 +341,11 @@ class AirDryZoneAbsoluteHumiditySensor(AirDryZoneEntity, SensorEntity):
 
     def __init__(self, coordinator: AirDryCoordinator, zone_id: str) -> None:
         super().__init__(coordinator, zone_id, "absolute_humidity")
+
+    @property
+    def available(self) -> bool:
+        zone = self.zone_data
+        return super().available and zone is not None and zone.available
 
     @property
     def native_value(self) -> float | None:

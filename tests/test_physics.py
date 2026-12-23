@@ -372,6 +372,63 @@ class TestOutdoorSimulation(unittest.TestCase):
         self.assertGreater(alt_out.delta_hours, 0.3)
         self.assertFalse(alt_out.faster)
 
+    def test_hour_rollover_interpolation_is_continuous(self) -> None:
+        base = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+        # Warming morning followed by cold night (same cliff shape as Madrid winter)
+        temps = [5.5, 8.1, 9.3, 10.6, 11.6, 12.1, 12.3, 11.6, 10.3, 9.3, 8.1, 7.6,
+                 6.6, 5.8, 5.1, 4.3, 3.9, 3.4, 2.9, 2.6, 2.1, 1.6, 1.6, 2.1, 3.6]
+        rhs = [78.0, 72.0, 64.0, 60.0, 58.0, 56.0, 58.0, 60.0, 64.0, 68.0, 72.0, 76.0,
+               80.0, 84.0, 88.0, 88.0, 88.0, 92.0, 92.0, 92.0, 92.0, 96.0, 96.0, 92.0, 88.0]
+        uvs = [0.2, 0.7, 1.6, 2.1, 2.1, 1.9, 1.4, 0.7, 0.1] + [0.0] * 16
+        full_fc = [
+            physics.HourlyForecastPoint(
+                dt=base + timedelta(hours=i),
+                temp_c=temps[i],
+                rh_pct=rhs[i],
+                wind_kmh=5.5,
+                uv_index=uvs[i],
+                condition="partlycloudy",
+            )
+            for i in range(len(temps))
+        ]
+        zone = physics.ZoneSpec(
+            zone_id="z1",
+            name="Terrace",
+            zone_type=const.ZONE_TYPE_OUTDOOR,
+            wind_exposure=const.WIND_PARTIAL,
+            sun_exposure=const.SUN_PARTIAL,
+        )
+        rem = physics.TOTAL_EFFECTIVE_UNITS * physics.load_factor_for(const.LOAD_HEAVY) * 0.90
+
+        fc_10 = full_fc[1:]   # starts at 10:00Z
+        fc_11 = full_fc[2:]   # rolled over to 11:00Z
+
+        def _sim_at(fc, minute: int, bias_t: float = 2.5, bias_rh: float = -14.0) -> float:
+            now = datetime(2026, 12, 23, 10, minute, tzinfo=UTC)
+            frac = minute / 60.0
+            t_cur = fc_10[0].temp_c + frac * (fc_10[1].temp_c - fc_10[0].temp_c) + bias_t
+            rh_cur = fc_10[0].rh_pct + frac * (fc_10[1].rh_pct - fc_10[0].rh_pct) + bias_rh
+            uv_cur = fc_10[0].uv_index + frac * (fc_10[1].uv_index - fc_10[0].uv_index)
+            cur = physics.OutdoorConditions(temp_c=t_cur, rh_pct=rh_cur, wind_kmh=5.5, uv_index=uv_cur)
+            return physics.simulate_outdoor_drying(rem, cur, fc, zone, now_dt=now).hours
+
+        h_1000 = _sim_at(fc_10, 0)
+        h_1030 = _sim_at(fc_10, 30)
+        h_1059 = _sim_at(fc_10, 59)
+
+        now_1100 = datetime(2026, 12, 23, 11, 0, tzinfo=UTC)
+        cur_1100 = physics.OutdoorConditions(
+            temp_c=fc_11[0].temp_c + 2.5,
+            rh_pct=fc_11[0].rh_pct - 14.0,
+            wind_kmh=5.5,
+            uv_index=fc_11[0].uv_index,
+        )
+        h_1100 = physics.simulate_outdoor_drying(rem, cur_1100, fc_11, zone, now_dt=now_1100).hours
+
+        self.assertLess(abs(h_1059 - h_1100), 0.3)
+        self.assertLess(abs(h_1000 - h_1030), 1.0)
+        self.assertLess(abs(h_1030 - h_1059), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

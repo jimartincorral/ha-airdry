@@ -79,6 +79,8 @@ from .const import (
     OUTDOOR_ZONE_TYPES,
     PASSIVE_SAVE_INTERVAL_MINUTES,
     RAIN_CONDITIONS,
+    SENSOR_HOLD_MINUTES,
+    STARTUP_SENSOR_GRACE_SECONDS,
     STATUS_DRY,
     STATUS_DRYING,
     STATUS_IDLE,
@@ -221,6 +223,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         )
         self._unsub_listeners: list[Callable[[], None]] = []
         self._unsub_debounce: Callable[[], None] | None = None
+        self._unsub_startup_retry: Callable[[], None] | None = None
+        self._started_at: datetime = dt_util.utcnow()
+        self._last_sensor_values: dict[str, tuple[datetime, float]] = {}
         self._forecast_cache: dict[str, tuple[datetime, list[HourlyForecastPoint]]] = {}
         self._force_forecast_refresh: bool = False
         self._last_passive_save: datetime | None = None
@@ -316,9 +321,43 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         if self._unsub_debounce is not None:
             self._unsub_debounce()
             self._unsub_debounce = None
+        if self._unsub_startup_retry is not None:
+            self._unsub_startup_retry()
+            self._unsub_startup_retry = None
         while self._unsub_listeners:
             unsub = self._unsub_listeners.pop()
             unsub()
+
+    @callback
+    def _schedule_startup_retry(self) -> None:
+        if self._unsub_startup_retry is not None:
+            return
+        self._unsub_startup_retry = async_call_later(
+            self.hass,
+            15.0,
+            self._async_startup_retry,
+        )
+
+    @callback
+    def _async_startup_retry(self, _now: datetime) -> None:
+        self._unsub_startup_retry = None
+        self.hass.async_create_task(self.async_request_refresh())
+
+    def _read_float_cached(
+        self, entity_id: str | None, now: datetime
+    ) -> tuple[float | None, bool]:
+        if not entity_id:
+            return None, False
+        live = self._read_float(entity_id)
+        if live is not None:
+            self._last_sensor_values[entity_id] = (now, live)
+            return live, False
+        cached = self._last_sensor_values.get(entity_id)
+        if cached is not None and (now - cached[0]) <= timedelta(minutes=SENSOR_HOLD_MINUTES):
+            return cached[1], False
+        if (now - self._started_at).total_seconds() < STARTUP_SENSOR_GRACE_SECONDS:
+            return None, True
+        return None, False
 
     def _read_float(self, entity_id: str | None) -> float | None:
         if not entity_id:
@@ -408,30 +447,34 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     precipitation_probability=float(row.get("precipitation_probability") or 0.0),
                 )
             )
-        self._forecast_cache[weather_entity] = (now, points)
+        if points:
+            self._forecast_cache[weather_entity] = (now, points)
         return points
 
     def _build_outdoor_conditions(
         self,
         forecast: list[HourlyForecastPoint],
+        now: datetime,
         temp_override: str | None = None,
         hum_override: str | None = None,
-    ) -> OutdoorConditions:
+    ) -> tuple[OutdoorConditions, bool]:
         weather_id = self.entry.data.get(CONF_WEATHER_ENTITY)
         fallback_id = self.entry.data.get(CONF_FALLBACK_WEATHER_ENTITY)
 
+        temp_sensor = temp_override or self.entry.data.get(CONF_OUTDOOR_TEMP_SENSOR)
+        local_temp, wait_t = self._read_float_cached(temp_sensor, now)
         temp_c = _first_not_none(
-            self._read_float(temp_override),
-            self._read_float(self.entry.data.get(CONF_OUTDOOR_TEMP_SENSOR)),
+            local_temp,
             self._read_attr_float(weather_id, "temperature"),
             self._read_attr_float(fallback_id, "temperature"),
         )
         if temp_c is None:
             temp_c = forecast[0].temp_c if forecast else 15.0
 
+        hum_sensor = hum_override or self.entry.data.get(CONF_OUTDOOR_HUMIDITY_SENSOR)
+        local_rh, wait_h = self._read_float_cached(hum_sensor, now)
         rh_pct = _first_not_none(
-            self._read_float(hum_override),
-            self._read_float(self.entry.data.get(CONF_OUTDOOR_HUMIDITY_SENSOR)),
+            local_rh,
             self._read_attr_float(weather_id, "humidity"),
             self._read_attr_float(fallback_id, "humidity"),
         )
@@ -487,14 +530,17 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         if sun_elev <= 0.0 and sun_state is not None:
             uv_index = 0.0
 
-        return OutdoorConditions(
-            temp_c=temp_c,
-            rh_pct=clamp(rh_pct, 1.0, 100.0),
-            wind_kmh=max(0.0, wind_kmh),
-            wind_gust_kmh=max(0.0, wind_gust_kmh),
-            uv_index=uv_index,
-            condition=condition,
-            is_raining=is_raining,
+        return (
+            OutdoorConditions(
+                temp_c=temp_c,
+                rh_pct=clamp(rh_pct, 1.0, 100.0),
+                wind_kmh=max(0.0, wind_kmh),
+                wind_gust_kmh=max(0.0, wind_gust_kmh),
+                uv_index=uv_index,
+                condition=condition,
+                is_raining=is_raining,
+            ),
+            wait_t or wait_h,
         )
 
     def _next_sunset(self) -> datetime | None:
@@ -529,7 +575,14 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         mold_threshold = float(self._option(CONF_MOLD_RH_THRESHOLD, DEFAULT_MOLD_RH_THRESHOLD))
         default_load = str(self._option(CONF_DEFAULT_LOAD_TYPE, LOAD_NORMAL))
 
-        base_outdoor = self._build_outdoor_conditions(forecast)
+        waiting_for_weather = bool(
+            weather_id
+            and not forecast
+            and (now - self._started_at).total_seconds() < STARTUP_SENSOR_GRACE_SECONDS
+        )
+        any_waiting_startup = waiting_for_weather
+
+        base_outdoor, _ = self._build_outdoor_conditions(forecast, now)
         base_outdoor_psy = compute_psychrometrics(base_outdoor.temp_c, base_outdoor.rh_pct)
         next_sunset = self._next_sunset()
 
@@ -569,11 +622,15 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 sun_exposure=str(sub.data.get(CONF_SUN_EXPOSURE, SUN_FULL)),
                 calibration_factor=eff_cal,
             )
-            zone_out = self._build_outdoor_conditions(
+            zone_out, waiting_sensor = self._build_outdoor_conditions(
                 forecast,
+                now,
                 temp_override=sub.data.get(CONF_TEMP_SENSOR),
                 hum_override=sub.data.get(CONF_HUMIDITY_SENSOR),
             )
+            zone_available = not (waiting_sensor or waiting_for_weather)
+            if not zone_available:
+                any_waiting_startup = True
             outdoor_sim_inputs[spec.zone_id] = (spec, zone_out)
             psy = compute_psychrometrics(zone_out.temp_c, zone_out.rh_pct)
 
@@ -600,7 +657,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     if not session.session_id:
                         session.session_id = uuid4().hex[:8]
                         important_dirty = True
-                    if session.last_tick_at is not None:
+                    if session.last_tick_at is not None and zone_available:
                         delta_min = clamp(
                             (now - session.last_tick_at).total_seconds() / 60.0,
                             0.0,
@@ -622,7 +679,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                                 is_getting_wet=getting_wet,
                             )
                             store_dirty = True
-                    session.last_tick_at = now
+                    if zone_available:
+                        session.last_tick_at = now
                     rem_units = remaining_effective_units(session.progress_pct) * load_factor_for(
                         session.load_type
                     )
@@ -655,7 +713,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     else:
                         s_status = STATUS_DRYING
 
-                    if session.progress_pct >= 100.0 and not session.dry_event_sent:
+                    if zone_available and session.progress_pct >= 100.0 and not session.dry_event_sent:
                         session.dry_event_sent = True
                         important_dirty = True
                         events_to_fire.append(
@@ -676,7 +734,12 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                         sim_sess.first_rain_in_hours is not None
                         and sim_sess.first_rain_in_hours <= 2
                     )
-                    if s_advice.rain_risk and rain_imminent and not session.rain_alert_sent:
+                    if (
+                        zone_available
+                        and s_advice.rain_risk
+                        and rain_imminent
+                        and not session.rain_alert_sent
+                    ):
                         session.rain_alert_sent = True
                         important_dirty = True
                         events_to_fire.append(
@@ -699,7 +762,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                             )
                         )
 
-                    if session.last_primary_advice != s_advice.primary_code:
+                    if zone_available and session.last_primary_advice != s_advice.primary_code:
                         prev = session.last_primary_advice
                         session.last_primary_advice = s_advice.primary_code
                         important_dirty = True
@@ -820,7 +883,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 auto_calibration_factor=round(auto_cal, 3),
                 auto_calibration_samples=auto_samples,
                 effective_calibration_factor=round(eff_cal, 3),
-                available=True,
+                available=zone_available,
             )
 
         best_safe_outdoor: tuple[str, float] | None = None
@@ -851,8 +914,10 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 zone_type=zone_type,
                 calibration_factor=eff_cal,
             )
-            temp_c = self._read_float(sub.data.get(CONF_TEMP_SENSOR))
-            rh_pct = self._read_float(sub.data.get(CONF_HUMIDITY_SENSOR))
+            temp_c, wait_in_t = self._read_float_cached(sub.data.get(CONF_TEMP_SENSOR), now)
+            rh_pct, wait_in_h = self._read_float_cached(sub.data.get(CONF_HUMIDITY_SENSOR), now)
+            if wait_in_t or wait_in_h:
+                any_waiting_startup = True
             available = temp_c is not None and rh_pct is not None
             temp_val = temp_c if temp_c is not None else 20.0
             rh_val = clamp(rh_pct if rh_pct is not None else 55.0, 1.0, 100.0)
@@ -954,7 +1019,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                                 delta_min,
                             )
                             store_dirty = True
-                    session.last_tick_at = now
+                    if available or session.last_tick_at is None:
+                        session.last_tick_at = now
                     rem_units = remaining_effective_units(session.progress_pct) * load_factor_for(
                         session.load_type
                     )
@@ -1127,7 +1193,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 continue
             alts: list[MoveAlternative] = []
             for dst_id, (dst_spec, dst_out) in outdoor_sim_inputs.items():
-                if dst_id == sess_rt.zone_id:
+                if dst_id == sess_rt.zone_id or not outdoor_results[dst_id].available:
                     continue
                 alts.append(
                     compute_move_alternative_outdoor(
@@ -1156,6 +1222,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 )
             alts.sort(key=lambda a: (a.rain_risk, a.time_remaining_hours))
             sess_rt.move_alternatives = alts
+
+        if any_waiting_startup:
+            self._schedule_startup_retry()
 
         all_session_runtimes.sort(key=lambda s: s.started_at)
         best_zone = self._select_best_zone(all_zones)
