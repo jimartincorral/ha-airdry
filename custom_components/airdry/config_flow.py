@@ -64,10 +64,12 @@ from .const import (
 )
 
 
-def _hub_schema() -> vol.Schema:
-    return vol.Schema(
+def _hub_schema(include_name: bool = True) -> vol.Schema:
+    fields: dict[Any, Any] = {}
+    if include_name:
+        fields[vol.Required(CONF_NAME, default=DEFAULT_HUB_NAME)] = selector.TextSelector()
+    fields.update(
         {
-            vol.Required(CONF_NAME, default=DEFAULT_HUB_NAME): selector.TextSelector(),
             vol.Required(CONF_WEATHER_ENTITY): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="weather")
             ),
@@ -85,6 +87,7 @@ def _hub_schema() -> vol.Schema:
             ),
         }
     )
+    return vol.Schema(fields)
 
 
 def _zone_base_schema() -> vol.Schema:
@@ -204,6 +207,27 @@ class AirDryConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_create_entry(title=title, data=user_input)
 
         return self.async_show_form(step_id="user", data_schema=_hub_schema())
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change the weather, outdoor sensor, and heating entities of a hub."""
+        entry = self._get_reconfigure_entry()
+        if user_input is not None:
+            # Replace all entities, so that clearing an optional one removes it.
+            # The update listener reloads the entry.
+            self.hass.config_entries.async_update_entry(
+                entry,
+                data={CONF_NAME: entry.data.get(CONF_NAME, entry.title), **user_input},
+            )
+            return self.async_abort(reason="reconfigure_successful")
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                _hub_schema(include_name=False), entry.data
+            ),
+        )
 
     @staticmethod
     @callback

@@ -41,6 +41,8 @@ Copy `custom_components/airdry/` into your Home Assistant `<config>/custom_compo
 - **Outdoor temperature & humidity sensors** (optional): override the weather entity for outdoor absolute humidity calculations.
 - **Central heating schedule or binary sensor** (optional): prevents AirDry from suggesting raising radiators outside heating hours.
 
+To change these later, open the hub's menu and select **Reconfigure**. Zones and active loads are kept.
+
 Readings may use any unit Home Assistant supports. AirDry converts them, and reports its own values in °C, km/h, and hours.
 
 If a zone has no temperature or humidity from any source, its estimates and advice become unavailable and its loads pause until readings return. During a weather outage, outdoor zones keep using the last forecast for up to 6 hours.
