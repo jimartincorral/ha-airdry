@@ -160,7 +160,7 @@ actions:
               cmp_lines: >-
                 {% set ns = namespace(lines=[]) %}
                 {% for z in eval_data.zones | default([], true) %}
-                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)'] %}
+                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)'] %}
                 {% endfor %}
                 {{ ns.lines | join('\n') }}
           - if:
@@ -177,20 +177,22 @@ actions:
                       {% set zd = zmap.by_id.get(s.zone_id, {}) %}
                       {% set lbl = (' · ' ~ s.label) if s.label else '' %}
                       {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
-                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt) %}
+                      {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
+                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) %}
                       {% set move_ns = namespace(lines=[]) %}
                       {% for alt in s.move_alternatives | default([], true) %}
                         {% set d = alt.delta_hours | float(0) %}
                         {% set diff = (' (' ~ (d | round(1)) ~ 'h)') if d <= -0.3 else ((' (+' ~ (d | round(1)) ~ 'h)') if d >= 0.3 else '') %}
                         {% set alt_r = (' · ready ~' ~ as_local(as_datetime(alt.estimated_ready)).strftime('%H:%M')) if alt.estimated_ready else '' %}
+                        {% set alt_b = (' · ⚡ w/ fan/AC: ~' ~ alt.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(alt.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (alt.time_remaining_boost_hours and alt.estimated_ready_boost) else '' %}
                         {% if alt.best_move_timing | default('not_needed') == 'later' and alt.best_move_at %}
                           {% set bm_at = as_local(as_datetime(alt.best_move_at)).strftime('%H:%M') %}
                           {% set bm_r = (' · ready ~' ~ as_local(as_datetime(alt.best_move_estimated_ready)).strftime('%H:%M')) if alt.best_move_estimated_ready else '' %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
+                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_b, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
                         {% elif alt.best_move_timing | default('not_needed') == 'now' %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r] %}
+                          {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b] %}
                         {% else %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ (' 🌧️' if alt.rain_risk else '')] %}
+                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b ~ (' 🌧️' if alt.rain_risk else '')] %}
                         {% endif %}
                       {% endfor %}
                       {% set move_block = ('\n' ~ (move_ns.lines | join('\n'))) if move_ns.lines else '' %}
@@ -270,7 +272,7 @@ actions:
               cmp_lines: >-
                 {% set ns = namespace(lines=[]) %}
                 {% for z in eval_data.zones | default([], true) %}
-                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)'] %}
+                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)'] %}
                 {% endfor %}
                 {{ ns.lines | join('\n') }}
           - action: telegram_bot.answer_callback_query
@@ -416,7 +418,7 @@ actions:
               cmp_lines: >-
                 {% set ns = namespace(lines=[]) %}
                 {% for z in eval_data.zones | default([], true) %}
-                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)'] %}
+                  {% set ns.lines = ns.lines + ['• ' ~ z.name ~ ': ~' ~ z.estimate_normal_hours ~ 'h' ~ ((' / ⚡ ~' ~ z.estimate_normal_boost_hours ~ 'h') if z.estimate_normal_boost_hours else '') ~ ' (' ~ z.temperature_c ~ ' °C, ' ~ z.humidity_pct ~ '%)'] %}
                 {% endfor %}
                 {{ ns.lines | join('\n') }}
           - if:
@@ -433,20 +435,22 @@ actions:
                       {% set zd = zmap.by_id.get(s.zone_id, {}) %}
                       {% set lbl = (' · ' ~ s.label) if s.label else '' %}
                       {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
-                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt) %}
+                      {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
+                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) %}
                       {% set move_ns = namespace(lines=[]) %}
                       {% for alt in s.move_alternatives | default([], true) %}
                         {% set d = alt.delta_hours | float(0) %}
                         {% set diff = (' (' ~ (d | round(1)) ~ 'h)') if d <= -0.3 else ((' (+' ~ (d | round(1)) ~ 'h)') if d >= 0.3 else '') %}
                         {% set alt_r = (' · ready ~' ~ as_local(as_datetime(alt.estimated_ready)).strftime('%H:%M')) if alt.estimated_ready else '' %}
+                        {% set alt_b = (' · ⚡ w/ fan/AC: ~' ~ alt.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(alt.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (alt.time_remaining_boost_hours and alt.estimated_ready_boost) else '' %}
                         {% if alt.best_move_timing | default('not_needed') == 'later' and alt.best_move_at %}
                           {% set bm_at = as_local(as_datetime(alt.best_move_at)).strftime('%H:%M') %}
                           {% set bm_r = (' · ready ~' ~ as_local(as_datetime(alt.best_move_estimated_ready)).strftime('%H:%M')) if alt.best_move_estimated_ready else '' %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
+                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_b, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
                         {% elif alt.best_move_timing | default('not_needed') == 'now' %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r] %}
+                          {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b] %}
                         {% else %}
-                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ (' 🌧️' if alt.rain_risk else '')] %}
+                          {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b ~ (' 🌧️' if alt.rain_risk else '')] %}
                         {% endif %}
                       {% endfor %}
                       {% set move_block = ('\n' ~ (move_ns.lines | join('\n'))) if move_ns.lines else '' %}
@@ -711,20 +715,22 @@ actions:
                           {% set zd = zmap.by_id.get(s.zone_id, {}) %}
                           {% set lbl = (' · ' ~ s.label) if s.label else '' %}
                           {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
-                          {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt) %}
+                          {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
+                          {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) %}
                           {% set move_ns = namespace(lines=[]) %}
                           {% for alt in s.move_alternatives | default([], true) %}
                             {% set d = alt.delta_hours | float(0) %}
                             {% set diff = (' (' ~ (d | round(1)) ~ 'h)') if d <= -0.3 else ((' (+' ~ (d | round(1)) ~ 'h)') if d >= 0.3 else '') %}
                             {% set alt_r = (' · ready ~' ~ as_local(as_datetime(alt.estimated_ready)).strftime('%H:%M')) if alt.estimated_ready else '' %}
+                            {% set alt_b = (' · ⚡ w/ fan/AC: ~' ~ alt.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(alt.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (alt.time_remaining_boost_hours and alt.estimated_ready_boost) else '' %}
                             {% if alt.best_move_timing | default('not_needed') == 'later' and alt.best_move_at %}
                               {% set bm_at = as_local(as_datetime(alt.best_move_at)).strftime('%H:%M') %}
                               {% set bm_r = (' · ready ~' ~ as_local(as_datetime(alt.best_move_estimated_ready)).strftime('%H:%M')) if alt.best_move_estimated_ready else '' %}
-                              {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
+                              {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_b, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
                             {% elif alt.best_move_timing | default('not_needed') == 'now' %}
-                              {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r] %}
+                              {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b] %}
                             {% else %}
-                              {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ (' 🌧️' if alt.rain_risk else '')] %}
+                              {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b ~ (' 🌧️' if alt.rain_risk else '')] %}
                             {% endif %}
                           {% endfor %}
                           {% set move_block = ('\n' ~ (move_ns.lines | join('\n'))) if move_ns.lines else '' %}
@@ -830,20 +836,22 @@ actions:
                               {% set zd = zmap.by_id.get(s.zone_id, {}) %}
                               {% set lbl = (' · ' ~ s.label) if s.label else '' %}
                               {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
-                              {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt) %}
+                              {% set s_boost = (' · ⚡ w/ fan/AC: ~' ~ s.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(s.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (s.time_remaining_boost_hours and s.estimated_ready_boost and (s.progress_pct | float(0) < 100)) else '' %}
+                              {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt ~ s_boost) %}
                               {% set move_ns = namespace(lines=[]) %}
                               {% for alt in s.move_alternatives | default([], true) %}
                                 {% set d = alt.delta_hours | float(0) %}
                                 {% set diff = (' (' ~ (d | round(1)) ~ 'h)') if d <= -0.3 else ((' (+' ~ (d | round(1)) ~ 'h)') if d >= 0.3 else '') %}
                                 {% set alt_r = (' · ready ~' ~ as_local(as_datetime(alt.estimated_ready)).strftime('%H:%M')) if alt.estimated_ready else '' %}
+                                {% set alt_b = (' · ⚡ w/ fan/AC: ~' ~ alt.time_remaining_boost_hours ~ 'h (~' ~ as_local(as_datetime(alt.estimated_ready_boost)).strftime('%H:%M') ~ ')') if (alt.time_remaining_boost_hours and alt.estimated_ready_boost) else '' %}
                                 {% if alt.best_move_timing | default('not_needed') == 'later' and alt.best_move_at %}
                                   {% set bm_at = as_local(as_datetime(alt.best_move_at)).strftime('%H:%M') %}
                                   {% set bm_r = (' · ready ~' ~ as_local(as_datetime(alt.best_move_estimated_ready)).strftime('%H:%M')) if alt.best_move_estimated_ready else '' %}
-                                  {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
+                                  {% set move_ns.lines = move_ns.lines + ['↪️ If moved now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_b, '⏰ Best to move to ' ~ alt.zone_name ~ ' from ~' ~ bm_at ~ ': ~' ~ alt.best_move_total_hours ~ 'h (saves ' ~ alt.best_move_saving_hours ~ 'h' ~ bm_r ~ ')'] %}
                                 {% elif alt.best_move_timing | default('not_needed') == 'now' %}
-                                  {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r] %}
+                                  {% set move_ns.lines = move_ns.lines + ['↪️ Better to move now to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b] %}
                                 {% else %}
-                                  {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ (' 🌧️' if alt.rain_risk else '')] %}
+                                  {% set move_ns.lines = move_ns.lines + ['↪️ If moved to ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h' ~ diff ~ alt_r ~ alt_b ~ (' 🌧️' if alt.rain_risk else '')] %}
                                 {% endif %}
                               {% endfor %}
                               {% set move_block = ('\n' ~ (move_ns.lines | join('\n'))) if move_ns.lines else '' %}

@@ -115,6 +115,7 @@ Import from `blueprints/automation/airdry/` (or via GitHub URL once published):
 
 - **v1.1:** Multiple concurrent loads per zone, per-load move time alternatives (`move_alternatives`), continuous forecast interpolation with startup sensor guard, persistent microclimate bias correction, forecast caching, and censoring-safe auto-calibration from finish feedback (`just_right`, `already_dry`, `still_damp`).
 - **v1.2:** Optimal move-time crossover recommendations (`best_move_timing`, `best_move_at`, `best_move_saving_hours`) for active loads across zones, with rain safety guard.
+- **v1.3:** What-if fan/AC/boost drying previews (`estimate_normal_boost_hours`, `time_remaining_boost_hours`) and weekly heating-schedule-aware indoor projections (`schedule.get_schedule`).
 
 ---
 

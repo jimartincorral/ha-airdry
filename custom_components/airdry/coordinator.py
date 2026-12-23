@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -99,9 +99,11 @@ from .physics import (
     OutdoorConditions,
     Psychrometrics,
     SessionState,
+    WeeklyScheduleBlocks,
     ZoneSpec,
     advance_progress,
     build_indoor_schedule,
+    build_indoor_schedule_from_conditions,
     build_outdoor_schedule,
     clamp,
     compute_calibration_update,
@@ -111,6 +113,7 @@ from .physics import (
     compute_move_alternative_outdoor,
     compute_psychrometrics,
     estimate_indoor_hours,
+    estimate_indoor_schedule_hours,
     load_factor_for,
     remaining_effective_units,
     simulate_outdoor_drying,
@@ -144,6 +147,8 @@ class SessionRuntimeData:
     time_remaining_hours: float
     estimated_ready: datetime | None
     move_alternatives: list[MoveAlternative] = field(default_factory=list)
+    time_remaining_boost_hours: float | None = None
+    estimated_ready_boost: datetime | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -158,6 +163,16 @@ class SessionRuntimeData:
             "delivered_units": round(self.delivered_units, 1),
             "time_remaining_hours": round(self.time_remaining_hours, 1),
             "estimated_ready": self.estimated_ready.isoformat() if self.estimated_ready else None,
+            "time_remaining_boost_hours": (
+                round(self.time_remaining_boost_hours, 1)
+                if self.time_remaining_boost_hours is not None
+                else None
+            ),
+            "estimated_ready_boost": (
+                self.estimated_ready_boost.isoformat()
+                if self.estimated_ready_boost
+                else None
+            ),
             "move_alternatives": [alt.as_dict() for alt in self.move_alternatives],
         }
 
@@ -195,6 +210,9 @@ class ZoneRuntimeData:
     auto_calibration_samples: int
     effective_calibration_factor: float
     available: bool
+    estimate_normal_boost_hours: float | None = None
+    time_remaining_boost_hours: float | None = None
+    estimated_ready_boost: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -229,6 +247,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         self._started_at: datetime = dt_util.utcnow()
         self._last_sensor_values: dict[str, tuple[datetime, float]] = {}
         self._forecast_cache: dict[str, tuple[datetime, list[HourlyForecastPoint]]] = {}
+        self._schedule_cache: dict[str, tuple[datetime, WeeklyScheduleBlocks]] = {}
         self._force_forecast_refresh: bool = False
         self._last_passive_save: datetime | None = None
 
@@ -453,6 +472,71 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             self._forecast_cache[weather_entity] = (now, points)
         return points
 
+    async def _async_fetch_heating_schedule(
+        self, schedule_entity: str | None, now: datetime
+    ) -> WeeklyScheduleBlocks | None:
+        if not schedule_entity or not str(schedule_entity).startswith("schedule."):
+            return None
+
+        cached = self._schedule_cache.get(schedule_entity)
+        if (
+            cached is not None
+            and not self._force_forecast_refresh
+            and (now - cached[0]) < timedelta(minutes=FORECAST_CACHE_TTL_MINUTES)
+        ):
+            return cached[1]
+
+        try:
+            response = await self.hass.services.async_call(
+                "schedule",
+                "get_schedule",
+                {"entity_id": schedule_entity},
+                blocking=True,
+                return_response=True,
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Failed to fetch schedule %s: %s", schedule_entity, err)
+            return cached[1] if cached is not None else None
+
+        if not isinstance(response, dict):
+            return cached[1] if cached is not None else None
+        raw_sched = response.get(schedule_entity)
+        if not isinstance(raw_sched, dict):
+            return cached[1] if cached is not None else None
+
+        def _parse_sec(val: Any) -> int | None:
+            parts = str(val or "").strip().split(":")
+            if len(parts) < 2:
+                return None
+            try:
+                hh = int(parts[0])
+                mm = int(parts[1])
+                ss = int(parts[2]) if len(parts) >= 3 else 0
+            except ValueError:
+                return None
+            if hh == 24 and mm == 0 and ss == 0:
+                return 86400
+            return hh * 3600 + mm * 60 + ss
+
+        parsed: WeeklyScheduleBlocks = {}
+        for day, ranges in raw_sched.items():
+            if not isinstance(ranges, list):
+                continue
+            day_blocks: list[tuple[int, int]] = []
+            for blk in ranges:
+                if not isinstance(blk, dict):
+                    continue
+                start_s = _parse_sec(blk.get("from"))
+                end_s = _parse_sec(blk.get("to"))
+                if start_s is not None and end_s is not None and end_s > start_s:
+                    day_blocks.append((start_s, end_s))
+            parsed[str(day).lower()] = day_blocks
+
+        if parsed:
+            self._schedule_cache[schedule_entity] = (now, parsed)
+            return parsed
+        return cached[1] if cached is not None else None
+
     def _build_outdoor_conditions(
         self,
         forecast: list[HourlyForecastPoint],
@@ -565,10 +649,12 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         weather_id = self.entry.data.get(CONF_WEATHER_ENTITY)
         fallback_id = self.entry.data.get(CONF_FALLBACK_WEATHER_ENTITY)
 
+        schedule_entity = self.entry.data.get(CONF_HEATING_SCHEDULE_ENTITY)
         try:
             forecast = await self._async_fetch_hourly_forecast(weather_id, now)
             if not forecast and fallback_id:
                 forecast = await self._async_fetch_hourly_forecast(fallback_id, now)
+            heating_weekly_blocks = await self._async_fetch_heating_schedule(schedule_entity, now)
         finally:
             self._force_forecast_refresh = False
 
@@ -587,12 +673,17 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         base_outdoor, _ = self._build_outdoor_conditions(forecast, now)
         base_outdoor_psy = compute_psychrometrics(base_outdoor.temp_c, base_outdoor.rh_pct)
         next_sunset = self._next_sunset()
+        local_tz = dt_util.get_default_time_zone()
 
-        schedule_entity = self.entry.data.get(CONF_HEATING_SCHEDULE_ENTITY)
         heating_schedule_on = True
+        heating_next_event: datetime | None = None
         if schedule_entity:
             sched_state = self.hass.states.get(schedule_entity)
             heating_schedule_on = sched_state is not None and sched_state.state == STATE_ON
+            raw_next = sched_state.attributes.get("next_event") if sched_state else None
+            if raw_next:
+                parsed_next = dt_util.parse_datetime(str(raw_next))
+                heating_next_event = dt_util.as_utc(parsed_next) if parsed_next else None
 
         subentries = self._zone_subentries()
         store_dirty = False
@@ -897,7 +988,18 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
         # Second pass: evaluate indoor zones
         all_zones: dict[str, ZoneRuntimeData] = dict(outdoor_results)
-        indoor_rates: dict[str, tuple[ZoneSpec, float, bool]] = {}
+        indoor_meta: dict[
+            str,
+            tuple[
+                ZoneSpec,
+                float,
+                bool,
+                IndoorConditions,
+                IndoorConditions | None,
+                list[tuple[datetime, float, float, bool]],
+                list[tuple[datetime, float, float, bool]] | None,
+            ],
+        ] = {}
 
         for sub in subentries:
             zone_type = str(sub.data.get(CONF_ZONE_TYPE, ZONE_TYPE_INDOOR))
@@ -987,8 +1089,51 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             )
             room_psy = compute_psychrometrics(temp_val, rh_val)
             rate = compute_indoor_rate(indoor_cond, spec.calibration_factor)
-            indoor_rates[spec.zone_id] = (spec, rate, available)
-            est_normal = estimate_indoor_hours(TOTAL_EFFECTIVE_UNITS, rate)
+            indoor_sched = build_indoor_schedule_from_conditions(
+                cond=indoor_cond,
+                calibration_factor=spec.calibration_factor,
+                now_dt=now,
+                local_tz=local_tz,
+                weekly_blocks=heating_weekly_blocks,
+                next_event=heating_next_event,
+            )
+            est_normal = estimate_indoor_schedule_hours(TOTAL_EFFECTIVE_UNITS, indoor_sched)
+
+            boost_cond: IndoorConditions | None = None
+            boost_sched: list[tuple[datetime, float, float, bool]] | None = None
+            est_normal_boost: float | None = None
+            if (
+                available
+                and not (manual_boost or fan_active or ac_mode != "off" or dehum_active)
+                and (has_manual_boost or bool(fan_entities) or bool(ac_entity) or bool(dehum_entity))
+            ):
+                if dehum_entity:
+                    boost_cond = replace(indoor_cond, dehumidifier_active=True)
+                elif ac_entity:
+                    boost_cond = replace(indoor_cond, ac_mode="dry" if temp_val >= 20.0 else "heat")
+                else:
+                    boost_cond = replace(indoor_cond, manual_boost_active=True)
+                boost_sched = build_indoor_schedule_from_conditions(
+                    cond=boost_cond,
+                    calibration_factor=spec.calibration_factor,
+                    now_dt=now,
+                    local_tz=local_tz,
+                    weekly_blocks=heating_weekly_blocks,
+                    next_event=heating_next_event,
+                )
+                est_normal_boost = round(
+                    estimate_indoor_schedule_hours(TOTAL_EFFECTIVE_UNITS, boost_sched), 1
+                )
+
+            indoor_meta[spec.zone_id] = (
+                spec,
+                rate,
+                available,
+                indoor_cond,
+                boost_cond,
+                indoor_sched,
+                boost_sched,
+            )
 
             load_type = self.store.load_types.get(spec.zone_id, default_load)
             if load_type not in LOAD_TYPES:
@@ -1026,12 +1171,18 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     rem_units = remaining_effective_units(session.progress_pct) * load_factor_for(
                         session.load_type
                     )
-                    s_remaining = estimate_indoor_hours(rem_units, rate)
+                    s_remaining = estimate_indoor_schedule_hours(rem_units, indoor_sched)
                     s_ready = (
                         now + timedelta(hours=s_remaining)
                         if session.progress_pct < 100.0
                         else now
                     )
+                    s_rem_boost: float | None = None
+                    s_ready_boost: datetime | None = None
+                    if boost_sched is not None and session.progress_pct < 100.0:
+                        s_rem_boost_raw = estimate_indoor_schedule_hours(rem_units, boost_sched)
+                        s_rem_boost = round(s_rem_boost_raw, 1)
+                        s_ready_boost = now + timedelta(hours=s_rem_boost_raw)
                     s_status = STATUS_DRY if session.progress_pct >= 100.0 else STATUS_DRYING
 
                     if session.progress_pct >= 100.0 and not session.dry_event_sent:
@@ -1064,12 +1215,17 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                             delivered_units=round(session.delivered_units, 1),
                             time_remaining_hours=round(s_remaining, 1),
                             estimated_ready=s_ready if session.progress_pct < 100.0 else None,
+                            time_remaining_boost_hours=s_rem_boost,
+                            estimated_ready_boost=s_ready_boost,
                         )
                     )
 
                 all_session_runtimes.extend(session_runtimes)
                 progress_pct = min(s.progress_pct for s in session_runtimes)
-                time_remaining = max(s.time_remaining_hours for s in session_runtimes)
+                longest_rt = max(session_runtimes, key=lambda s: s.time_remaining_hours)
+                time_remaining = longest_rt.time_remaining_hours
+                time_remaining_boost = longest_rt.time_remaining_boost_hours
+                estimated_ready_boost = longest_rt.estimated_ready_boost
                 ready_candidates = [
                     s.estimated_ready for s in session_runtimes if s.estimated_ready is not None
                 ]
@@ -1078,7 +1234,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 load_type = (
                     session_runtimes[0].load_type
                     if len(session_runtimes) == 1
-                    else max(session_runtimes, key=lambda s: s.time_remaining_hours).load_type
+                    else longest_rt.load_type
                 )
                 status = (
                     STATUS_DRY
@@ -1089,7 +1245,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             else:
                 progress_pct = 0.0
                 time_remaining = None
+                time_remaining_boost = None
                 estimated_ready = None
+                estimated_ready_boost = None
                 started_at = None
                 status = STATUS_IDLE
                 eval_hours = est_normal
@@ -1173,6 +1331,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 auto_calibration_samples=auto_samples,
                 effective_calibration_factor=round(eff_cal, 3),
                 available=available,
+                estimate_normal_boost_hours=est_normal_boost,
+                time_remaining_boost_hours=time_remaining_boost,
+                estimated_ready_boost=estimated_ready_boost,
             )
 
         if important_dirty or (
@@ -1196,19 +1357,38 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             src_outdoor_sched = None
             src_open_air = False
             src_indoor_rate: float | None = None
+            src_indoor_cond: IndoorConditions | None = None
+            src_indoor_spec: ZoneSpec | None = None
+            src_indoor_sched = None
             if sess_rt.zone_id in outdoor_sim_inputs:
                 src_spec, src_out = outdoor_sim_inputs[sess_rt.zone_id]
                 src_outdoor_sched = build_outdoor_schedule(
                     src_out, forecast, src_spec, rain_threshold, now
                 )
                 src_open_air = src_spec.zone_type == ZONE_TYPE_OUTDOOR
-            elif sess_rt.zone_id in indoor_rates:
-                src_indoor_rate = indoor_rates[sess_rt.zone_id][1]
+            elif sess_rt.zone_id in indoor_meta:
+                src_indoor_spec, src_indoor_rate, _, src_indoor_cond, _, src_indoor_sched, _ = (
+                    indoor_meta[sess_rt.zone_id]
+                )
 
             alts: list[MoveAlternative] = []
             for dst_id, (dst_spec, dst_out) in outdoor_sim_inputs.items():
                 if dst_id == sess_rt.zone_id or not outdoor_results[dst_id].available:
                     continue
+                eff_src_out_sched = src_outdoor_sched
+                if eff_src_out_sched is None and src_indoor_cond is not None and src_indoor_spec is not None:
+                    dst_out_sched = build_outdoor_schedule(
+                        dst_out, forecast, dst_spec, rain_threshold, now
+                    )
+                    eff_src_out_sched = build_indoor_schedule_from_conditions(
+                        cond=src_indoor_cond,
+                        calibration_factor=src_indoor_spec.calibration_factor,
+                        now_dt=now,
+                        template_schedule=dst_out_sched,
+                        local_tz=local_tz,
+                        weekly_blocks=heating_weekly_blocks,
+                        next_event=heating_next_event,
+                    )
                 alts.append(
                     compute_move_alternative_outdoor(
                         dst_spec=dst_spec,
@@ -1219,17 +1399,36 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                         current_remaining_hours=sess_rt.time_remaining_hours,
                         rain_prob_threshold=rain_threshold,
                         now_dt=now,
-                        src_schedule=src_outdoor_sched,
+                        src_schedule=eff_src_out_sched,
                         src_open_air=src_open_air,
                         src_indoor_rate=src_indoor_rate,
                     )
                 )
-            for dst_id, (dst_spec, dst_rate, dst_avail) in indoor_rates.items():
+            for dst_id, (
+                dst_spec,
+                dst_rate,
+                dst_avail,
+                dst_cond,
+                _dst_boost_cond,
+                dst_full_sched,
+                dst_boost_sched,
+            ) in indoor_meta.items():
                 if dst_id == sess_rt.zone_id or not dst_avail:
                     continue
-                eff_in_src_sched = src_outdoor_sched
-                if eff_in_src_sched is None and src_indoor_rate is not None:
-                    eff_in_src_sched = build_indoor_schedule(src_indoor_rate, now)
+                if src_outdoor_sched is not None:
+                    eff_in_src_sched = src_outdoor_sched
+                    eff_dst_sched = build_indoor_schedule_from_conditions(
+                        cond=dst_cond,
+                        calibration_factor=dst_spec.calibration_factor,
+                        now_dt=now,
+                        template_schedule=src_outdoor_sched,
+                        local_tz=local_tz,
+                        weekly_blocks=heating_weekly_blocks,
+                        next_event=heating_next_event,
+                    )
+                else:
+                    eff_in_src_sched = src_indoor_sched
+                    eff_dst_sched = dst_full_sched
                 alts.append(
                     compute_move_alternative_indoor(
                         dst_spec=dst_spec,
@@ -1240,6 +1439,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                         now_dt=now,
                         src_schedule=eff_in_src_sched,
                         src_open_air=src_open_air,
+                        dst_schedule=eff_dst_sched,
+                        dst_boost_schedule=dst_boost_sched,
                     )
                 )
             alts.sort(key=lambda a: (a.rain_risk, a.time_remaining_hours))
@@ -1636,8 +1837,13 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             "started_at": zone.started_at.isoformat() if zone.started_at else None,
             "progress_pct": zone.progress_pct,
             "estimate_normal_hours": zone.estimate_normal_hours,
+            "estimate_normal_boost_hours": zone.estimate_normal_boost_hours,
             "time_remaining_hours": zone.time_remaining_hours,
+            "time_remaining_boost_hours": zone.time_remaining_boost_hours,
             "estimated_ready": zone.estimated_ready.isoformat() if zone.estimated_ready else None,
+            "estimated_ready_boost": (
+                zone.estimated_ready_boost.isoformat() if zone.estimated_ready_boost else None
+            ),
             "temperature_c": round(zone.psychrometrics.temp_c, 1),
             "humidity_pct": round(zone.psychrometrics.rh_pct, 1),
             "vpd_kpa": round(zone.psychrometrics.vpd_kpa, 2),

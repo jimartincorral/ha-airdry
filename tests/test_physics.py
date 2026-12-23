@@ -555,6 +555,122 @@ class TestOutdoorSimulation(unittest.TestCase):
         )
         self.assertEqual(alt_rain.best_move_timing, "not_needed")
 
+    def test_indoor_schedule_respects_heating_turn_off_and_turn_on(self) -> None:
+        blocks = {day: [(10 * 3600 + 30 * 60, 22 * 3600 + 30 * 60)] for day in (
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
+        )}
+        cond_on = physics.IndoorConditions(
+            temp_c=20.0,
+            rh_pct=45.0,
+            outdoor_ah_gm3=5.8,
+            heater_active=True,
+            heating_schedule_on=True,
+        )
+        now_eve = datetime(2026, 12, 23, 21, 0, tzinfo=UTC)  # turns off at 22:30
+        sched_eve = physics.build_indoor_schedule_from_conditions(
+            cond=cond_on,
+            calibration_factor=1.0,
+            now_dt=now_eve,
+            local_tz=UTC,
+            weekly_blocks=blocks,
+        )
+        flat_rate = physics.compute_indoor_rate(cond_on, 1.0)
+        flat_hours = physics.estimate_indoor_hours(
+            physics.TOTAL_EFFECTIVE_UNITS * 1.55, flat_rate
+        )
+        sched_hours = physics.estimate_indoor_schedule_hours(
+            physics.TOTAL_EFFECTIVE_UNITS * 1.55, sched_eve
+        )
+        # Heating turning off at 22:30 slows drying significantly overnight
+        self.assertGreater(sched_hours, flat_hours + 0.8)
+
+        # Starting while OFF at 09:00 and turning ON at 10:30 speeds drying vs flat OFF
+        cond_off = physics.IndoorConditions(
+            temp_c=18.5,
+            rh_pct=49.0,
+            outdoor_ah_gm3=5.8,
+            heater_active=True,
+            heating_schedule_on=False,
+        )
+        now_morn = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+        sched_morn = physics.build_indoor_schedule_from_conditions(
+            cond=cond_off,
+            calibration_factor=1.0,
+            now_dt=now_morn,
+            local_tz=UTC,
+            weekly_blocks=blocks,
+        )
+        flat_off_hours = physics.estimate_indoor_hours(
+            physics.TOTAL_EFFECTIVE_UNITS * 1.55, physics.compute_indoor_rate(cond_off, 1.0)
+        )
+        sched_morn_hours = physics.estimate_indoor_schedule_hours(
+            physics.TOTAL_EFFECTIVE_UNITS * 1.55, sched_morn
+        )
+        self.assertLess(sched_morn_hours, flat_off_hours - 0.8)
+
+        # heater_active=False stays flat even with weekly_blocks
+        cond_no_heater = physics.IndoorConditions(
+            temp_c=20.0,
+            rh_pct=45.0,
+            outdoor_ah_gm3=5.8,
+            heater_active=False,
+            heating_schedule_on=True,
+        )
+        sched_no_heater = physics.build_indoor_schedule_from_conditions(
+            cond=cond_no_heater,
+            calibration_factor=1.0,
+            now_dt=now_eve,
+            local_tz=UTC,
+            weekly_blocks=blocks,
+        )
+        self.assertAlmostEqual(
+            physics.estimate_indoor_schedule_hours(physics.TOTAL_EFFECTIVE_UNITS, sched_no_heater),
+            physics.estimate_indoor_hours(
+                physics.TOTAL_EFFECTIVE_UNITS, physics.compute_indoor_rate(cond_no_heater, 1.0)
+            ),
+            places=2,
+        )
+
+    def test_boost_what_if_scenario_in_move_alternative(self) -> None:
+        now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+        in_spec = physics.ZoneSpec(
+            zone_id="z_in", name="Office", zone_type=const.ZONE_TYPE_INDOOR
+        )
+        base_cond = physics.IndoorConditions(
+            temp_c=20.0, rh_pct=45.0, outdoor_ah_gm3=5.8, heater_active=True, heating_schedule_on=True
+        )
+        boost_cond = physics.IndoorConditions(
+            temp_c=20.0,
+            rh_pct=45.0,
+            outdoor_ah_gm3=5.8,
+            heater_active=True,
+            heating_schedule_on=True,
+            manual_boost_active=True,
+        )
+        dst_sched = physics.build_indoor_schedule_from_conditions(
+            cond=base_cond, calibration_factor=1.0, now_dt=now
+        )
+        dst_boost_sched = physics.build_indoor_schedule_from_conditions(
+            cond=boost_cond, calibration_factor=1.0, now_dt=now
+        )
+        alt = physics.compute_move_alternative_indoor(
+            dst_spec=in_spec,
+            dst_rate_pct_h=physics.compute_indoor_rate(base_cond, 1.0),
+            progress_pct=15.0,
+            load_type=const.LOAD_HEAVY,
+            current_remaining_hours=24.0,
+            now_dt=now,
+            dst_schedule=dst_sched,
+            dst_boost_schedule=dst_boost_sched,
+        )
+        self.assertIsNotNone(alt.time_remaining_boost_hours)
+        self.assertIsNotNone(alt.estimated_ready_boost)
+        self.assertLess(alt.time_remaining_boost_hours, alt.time_remaining_hours)
+        d = alt.as_dict()
+        self.assertIn("time_remaining_boost_hours", d)
+        self.assertIn("estimated_ready_boost", d)
+        self.assertEqual(d["time_remaining_boost_hours"], alt.time_remaining_boost_hours)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -82,6 +82,7 @@ class AirDryBestZoneSensor(AirDryHubEntity, SensorEntity):
                     "zone_type": z.spec.zone_type,
                     "status": z.status,
                     "estimate_normal_hours": z.estimate_normal_hours,
+                    "estimate_normal_boost_hours": z.estimate_normal_boost_hours,
                     "rain_risk": z.advice.rain_risk,
                     "primary_advice": z.advice.primary_code,
                 }
@@ -166,6 +167,13 @@ class AirDryZoneEstimateSensor(AirDryZoneEntity, SensorEntity):
         zone = self.zone_data
         return zone.estimate_normal_hours if zone else None
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        zone = self.zone_data
+        if not zone:
+            return {}
+        return {"estimate_boost_hours": zone.estimate_normal_boost_hours}
+
 
 class AirDryZoneTimeRemainingSensor(AirDryZoneEntity, SensorEntity):
     """Remaining drying time for the active session in this zone."""
@@ -193,6 +201,18 @@ class AirDryZoneTimeRemainingSensor(AirDryZoneEntity, SensorEntity):
     def native_value(self) -> float | None:
         zone = self.zone_data
         return zone.time_remaining_hours if zone else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        zone = self.zone_data
+        if not zone:
+            return {}
+        return {
+            "time_remaining_boost_hours": zone.time_remaining_boost_hours,
+            "estimated_ready_boost": (
+                zone.estimated_ready_boost.isoformat() if zone.estimated_ready_boost else None
+            ),
+        }
 
 
 class AirDryZoneEstimatedReadySensor(AirDryZoneEntity, SensorEntity):

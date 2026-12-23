@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, tzinfo
 from typing import Any
 
 from .const import (
@@ -651,6 +651,8 @@ class MoveAlternative:
     best_move_total_hours: float | None = None
     best_move_estimated_ready: datetime | None = None
     best_move_saving_hours: float = 0.0
+    time_remaining_boost_hours: float | None = None
+    estimated_ready_boost: datetime | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -681,10 +683,30 @@ class MoveAlternative:
                 else None
             ),
             "best_move_saving_hours": round(self.best_move_saving_hours, 1),
+            "time_remaining_boost_hours": (
+                round(self.time_remaining_boost_hours, 1)
+                if self.time_remaining_boost_hours is not None
+                else None
+            ),
+            "estimated_ready_boost": (
+                self.estimated_ready_boost.isoformat()
+                if self.estimated_ready_boost
+                else None
+            ),
         }
 
 
 ScheduleSlot = tuple[datetime, float, float, bool]
+WeeklyScheduleBlocks = dict[str, list[tuple[int, int]]]
+_WEEKDAY_NAMES: tuple[str, ...] = (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+)
 
 
 def build_outdoor_schedule(
@@ -802,6 +824,89 @@ def build_indoor_schedule(
         (now_dt + timedelta(hours=i), 1.0, rate_pct_h, False)
         for i in range(MAX_SIMULATION_HOURS)
     ]
+
+
+def is_schedule_on_at(
+    dt_utc: datetime,
+    local_tz: tzinfo | None,
+    weekly_blocks: WeeklyScheduleBlocks | None,
+    current_on: bool,
+    next_event: datetime | None = None,
+) -> bool:
+    """Return whether a heating schedule is active at dt_utc."""
+    if weekly_blocks is not None:
+        local_dt = dt_utc.astimezone(local_tz) if local_tz is not None else dt_utc
+        day_name = _WEEKDAY_NAMES[local_dt.weekday()]
+        sec = local_dt.hour * 3600 + local_dt.minute * 60 + local_dt.second
+        return any(start_s <= sec < end_s for start_s, end_s in weekly_blocks.get(day_name, ()))
+    if next_event is not None:
+        return current_on if dt_utc < next_event else (not current_on)
+    return current_on
+
+
+def build_indoor_schedule_from_conditions(
+    *,
+    cond: IndoorConditions,
+    calibration_factor: float,
+    now_dt: datetime,
+    template_schedule: list[ScheduleSlot] | None = None,
+    local_tz: tzinfo | None = None,
+    weekly_blocks: WeeklyScheduleBlocks | None = None,
+    next_event: datetime | None = None,
+) -> list[ScheduleSlot]:
+    """Build indoor drying rate slots reflecting heating schedule shut-offs and turn-ons."""
+    if not cond.heater_active or (weekly_blocks is None and next_event is None):
+        rate = compute_indoor_rate(cond, calibration_factor)
+        return build_indoor_schedule(rate, now_dt, template_schedule=template_schedule)
+
+    if template_schedule is not None:
+        grid = [(dt, step_h) for dt, step_h, _, _ in template_schedule]
+    else:
+        grid = [
+            (now_dt + timedelta(hours=i * 0.5), 0.5)
+            for i in range(int(MAX_INDOOR_HOURS * 2))
+        ]
+
+    psy_now = compute_psychrometrics(cond.temp_c, cond.rh_pct)
+    ea_now = psy_now.actual_vapor_pressure_kpa
+    hours_in_flipped_state = 0.0
+    slots: list[ScheduleSlot] = []
+
+    for slot_dt, step_h in grid:
+        mid_dt = slot_dt + timedelta(hours=step_h / 2.0)
+        slot_on = is_schedule_on_at(
+            mid_dt, local_tz, weekly_blocks, cond.heating_schedule_on, next_event
+        )
+        if slot_on == cond.heating_schedule_on:
+            hours_in_flipped_state = 0.0
+            slot_cond = cond
+        else:
+            hours_in_flipped_state += step_h
+            if not slot_on:
+                cool_delta = 1.5 * (1.0 - math.exp(-hours_in_flipped_state / 2.5))
+                t_slot = max(14.0, cond.temp_c - cool_delta)
+            else:
+                warm_delta = 1.5 * (1.0 - math.exp(-hours_in_flipped_state / 2.0))
+                t_slot = min(25.0, cond.temp_c + warm_delta)
+            es_slot = _MAGNUS_A * math.exp((_MAGNUS_B * t_slot) / (t_slot + _MAGNUS_C))
+            rh_slot = clamp((ea_now / es_slot) * 100.0, 10.0, 95.0)
+            slot_cond = replace(
+                cond, temp_c=t_slot, rh_pct=rh_slot, heating_schedule_on=slot_on
+            )
+        rate_slot = compute_indoor_rate(slot_cond, calibration_factor)
+        slots.append((slot_dt, step_h, rate_slot, False))
+
+    return slots
+
+
+def estimate_indoor_schedule_hours(
+    rem_units: float, schedule: list[ScheduleSlot]
+) -> float:
+    """Estimate remaining indoor drying hours over a time-varying indoor schedule."""
+    if rem_units <= 0.0:
+        return 0.0
+    hours, _, _ = _simulate_schedule(rem_units, schedule, 0, outdoor_open_air=False)
+    return min(MAX_INDOOR_HOURS, hours)
 
 
 def _simulate_schedule(
@@ -933,21 +1038,37 @@ def compute_move_alternative_indoor(
     now_dt: datetime,
     src_schedule: list[ScheduleSlot] | None = None,
     src_open_air: bool = False,
+    dst_schedule: list[ScheduleSlot] | None = None,
+    dst_boost_schedule: list[ScheduleSlot] | None = None,
 ) -> MoveAlternative:
     """Estimate remaining time and best move hour if a load moves to an indoor zone."""
     rem_units = remaining_effective_units(progress_pct) * load_factor_for(load_type)
-    alt_hours_raw = estimate_indoor_hours(rem_units, dst_rate_pct_h)
+    if dst_schedule is not None:
+        alt_hours_raw = estimate_indoor_schedule_hours(rem_units, dst_schedule)
+    else:
+        alt_hours_raw = estimate_indoor_hours(rem_units, dst_rate_pct_h)
     alt_hours = round(alt_hours_raw, 1)
     delta = round(alt_hours - current_remaining_hours, 1)
     faster = delta <= -0.3
 
+    boost_hours: float | None = None
+    boost_ready: datetime | None = None
+    if dst_boost_schedule is not None and progress_pct < 100.0:
+        boost_raw = estimate_indoor_schedule_hours(rem_units, dst_boost_schedule)
+        boost_hours = round(boost_raw, 1)
+        boost_ready = now_dt + timedelta(hours=boost_raw)
+
     if src_schedule is not None:
-        dst_sched = build_indoor_schedule(dst_rate_pct_h, now_dt, template_schedule=src_schedule)
+        eff_dst_sched = (
+            dst_schedule
+            if dst_schedule is not None
+            else build_indoor_schedule(dst_rate_pct_h, now_dt, template_schedule=src_schedule)
+        )
         bm_timing, bm_at, bm_in, bm_tot, bm_ready, bm_sav = _optimize_move_timing(
             rem_units=rem_units,
             stay_hours=current_remaining_hours,
             src_schedule=src_schedule,
-            dst_schedule=dst_sched,
+            dst_schedule=eff_dst_sched,
             dst_open_air=False,
             src_open_air=src_open_air,
             now_dt=now_dt,
@@ -983,6 +1104,8 @@ def compute_move_alternative_indoor(
         best_move_total_hours=bm_tot,
         best_move_estimated_ready=bm_ready,
         best_move_saving_hours=bm_sav,
+        time_remaining_boost_hours=boost_hours,
+        estimated_ready_boost=boost_ready,
     )
 
 
