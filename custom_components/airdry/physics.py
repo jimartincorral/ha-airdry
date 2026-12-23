@@ -634,7 +634,7 @@ def compute_calibration_update(
 
 @dataclass(slots=True)
 class MoveAlternative:
-    """Estimated drying outcome if an active load is moved to another zone right now."""
+    """Estimated drying outcome if an active load is moved to another zone."""
 
     zone_id: str
     zone_name: str
@@ -645,6 +645,12 @@ class MoveAlternative:
     faster: bool
     rain_risk: bool
     exceeds_48h: bool
+    best_move_timing: str = "not_needed"
+    best_move_at: datetime | None = None
+    best_move_in_hours: float | None = None
+    best_move_total_hours: float | None = None
+    best_move_estimated_ready: datetime | None = None
+    best_move_saving_hours: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -657,7 +663,264 @@ class MoveAlternative:
             "faster": self.faster,
             "rain_risk": self.rain_risk,
             "exceeds_48h": self.exceeds_48h,
+            "best_move_timing": self.best_move_timing,
+            "best_move_at": self.best_move_at.isoformat() if self.best_move_at else None,
+            "best_move_in_hours": (
+                round(self.best_move_in_hours, 1)
+                if self.best_move_in_hours is not None
+                else None
+            ),
+            "best_move_total_hours": (
+                round(self.best_move_total_hours, 1)
+                if self.best_move_total_hours is not None
+                else None
+            ),
+            "best_move_estimated_ready": (
+                self.best_move_estimated_ready.isoformat()
+                if self.best_move_estimated_ready
+                else None
+            ),
+            "best_move_saving_hours": round(self.best_move_saving_hours, 1),
         }
+
+
+ScheduleSlot = tuple[datetime, float, float, bool]
+
+
+def build_outdoor_schedule(
+    current: OutdoorConditions,
+    forecast: list[HourlyForecastPoint],
+    zone: ZoneSpec,
+    rain_prob_threshold: int | float,
+    now_dt: datetime,
+) -> list[ScheduleSlot]:
+    """Build time-aligned (slot_dt, step_h, rate_pct_h, is_rain) slots for an outdoor zone."""
+    current_rate = compute_outdoor_rate(
+        temp_c=current.temp_c,
+        rh_pct=current.rh_pct,
+        wind_kmh=current.wind_kmh,
+        uv_index=current.uv_index,
+        is_raining=current.is_raining,
+        zone_type=zone.zone_type,
+        wind_exposure=zone.wind_exposure,
+        sun_exposure=zone.sun_exposure,
+        calibration_factor=zone.calibration_factor,
+    )
+    fc_now_temp, fc_now_rh, first_step_hours, current_fp, future_points = _align_forecast_to_now(
+        forecast, now_dt
+    )
+    bias_t = clamp(current.temp_c - fc_now_temp, -6.5, 6.5) if fc_now_temp is not None else 0.0
+    bias_rh = clamp(current.rh_pct - fc_now_rh, -25.0, 25.0) if fc_now_rh is not None else 0.0
+
+    slots: list[ScheduleSlot] = []
+    elapsed_hours = 0.0
+    for step_idx in range(MAX_SIMULATION_HOURS + 1):
+        if elapsed_hours >= float(MAX_SIMULATION_HOURS):
+            break
+        step_h = first_step_hours if step_idx == 0 else 1.0
+        step_h = min(step_h, float(MAX_SIMULATION_HOURS) - elapsed_hours)
+        if step_h <= 0.0:
+            break
+        weight = 0.35 + 0.65 * math.exp(-elapsed_hours / 4.0)
+        if step_idx == 0:
+            pprob_h = current_fp.precipitation_probability if current_fp else 0.0
+            prec_h = current_fp.precipitation_mm if current_fp else 0.0
+            is_rain_h = (
+                current.is_raining or prec_h > 0.1 or pprob_h >= rain_prob_threshold
+            )
+            slot_dt = now_dt
+            rate_h = (
+                compute_outdoor_rate(
+                    temp_c=current.temp_c,
+                    rh_pct=current.rh_pct,
+                    wind_kmh=current.wind_kmh,
+                    uv_index=current.uv_index,
+                    is_raining=is_rain_h,
+                    zone_type=zone.zone_type,
+                    wind_exposure=zone.wind_exposure,
+                    sun_exposure=zone.sun_exposure,
+                    calibration_factor=zone.calibration_factor,
+                )
+                if is_rain_h != current.is_raining
+                else current_rate
+            )
+        elif step_idx - 1 < len(future_points):
+            fh = future_points[step_idx - 1]
+            slot_dt = fh.dt
+            t_h = fh.temp_c + bias_t * weight
+            rh_base = fh.rh_pct if fh.rh_pct is not None else current.rh_pct
+            rh_h = clamp(rh_base + bias_rh * weight, 10.0, 100.0)
+            uv_h = (
+                max(0.0, fh.uv_index)
+                if fh.uv_index is not None
+                else _solar_from_condition(fh.condition)
+            )
+            is_rain_h = (
+                fh.condition in RAIN_CONDITIONS
+                or fh.precipitation_mm > 0.1
+                or fh.precipitation_probability >= rain_prob_threshold
+            )
+            rate_h = compute_outdoor_rate(
+                temp_c=t_h,
+                rh_pct=rh_h,
+                wind_kmh=max(0.0, fh.wind_kmh),
+                uv_index=uv_h,
+                is_raining=is_rain_h,
+                zone_type=zone.zone_type,
+                wind_exposure=zone.wind_exposure,
+                sun_exposure=zone.sun_exposure,
+                calibration_factor=zone.calibration_factor,
+            )
+        else:
+            slot_dt = now_dt + timedelta(hours=elapsed_hours)
+            is_rain_h = False
+            rate_h = compute_outdoor_rate(
+                temp_c=current.temp_c,
+                rh_pct=current.rh_pct,
+                wind_kmh=current.wind_kmh,
+                uv_index=0.0,
+                is_raining=False,
+                zone_type=zone.zone_type,
+                wind_exposure=zone.wind_exposure,
+                sun_exposure=zone.sun_exposure,
+                calibration_factor=zone.calibration_factor,
+            )
+        slots.append((slot_dt, step_h, rate_h, is_rain_h))
+        elapsed_hours += step_h
+    return slots
+
+
+def build_indoor_schedule(
+    rate_pct_h: float,
+    now_dt: datetime,
+    template_schedule: list[ScheduleSlot] | None = None,
+) -> list[ScheduleSlot]:
+    """Build constant-rate schedule slots for an indoor zone."""
+    if template_schedule:
+        return [(dt, step_h, rate_pct_h, False) for dt, step_h, _, _ in template_schedule]
+    return [
+        (now_dt + timedelta(hours=i), 1.0, rate_pct_h, False)
+        for i in range(MAX_SIMULATION_HOURS)
+    ]
+
+
+def _simulate_schedule(
+    rem_units: float,
+    schedule: list[ScheduleSlot],
+    start_idx: int,
+    outdoor_open_air: bool,
+) -> tuple[float, bool, bool]:
+    cap = float(MAX_SIMULATION_HOURS if outdoor_open_air else MAX_INDOOR_HOURS)
+    if rem_units <= 0.0:
+        return 0.0, True, False
+    rem = rem_units
+    hours = 0.0
+    hit_rain = False
+    for _, step_h, rate_h, is_rain in schedule[start_idx:]:
+        if outdoor_open_air and is_rain:
+            hit_rain = True
+        if rate_h <= 0.0:
+            hours += step_h
+        elif rem <= rate_h * step_h:
+            hours += rem / rate_h
+            return min(hours, cap), True, hit_rain
+        else:
+            rem -= rate_h * step_h
+            hours += step_h
+        if hours >= cap:
+            return cap, False, hit_rain
+    if rem > 0.0 and schedule:
+        last_rate = schedule[-1][2]
+        if last_rate > 0.0:
+            extra = rem / last_rate
+            if hours + extra <= cap:
+                return hours + extra, True, hit_rain
+            return cap, False, hit_rain
+    return min(hours, cap), False, hit_rain
+
+
+def _optimize_move_timing(
+    *,
+    rem_units: float,
+    stay_hours: float,
+    src_schedule: list[ScheduleSlot],
+    dst_schedule: list[ScheduleSlot],
+    dst_open_air: bool,
+    src_open_air: bool,
+    now_dt: datetime,
+) -> tuple[str, datetime | None, float | None, float | None, datetime | None, float]:
+    if not src_schedule or not dst_schedule:
+        return "not_needed", None, None, None, None, 0.0
+
+    rem_src = rem_units
+    elapsed_src = 0.0
+    total_0: float | None = None
+    best_k: int | None = None
+    best_total: float | None = None
+    best_elapsed: float | None = None
+    best_dt: datetime | None = None
+    src_faster_now = src_schedule[0][2] > dst_schedule[0][2]
+
+    max_k = min(len(src_schedule), len(dst_schedule))
+    for k in range(max_k):
+        if rem_src <= 0.0 or elapsed_src >= stay_hours:
+            break
+        hrs_dst, _, dst_rain = _simulate_schedule(rem_src, dst_schedule, k, dst_open_air)
+        total_k = elapsed_src + hrs_dst
+        if not (dst_open_air and dst_rain):
+            if k == 0:
+                total_0 = total_k
+            if best_k is None:
+                best_k = k
+                best_total = total_k
+                best_elapsed = elapsed_src
+                best_dt = src_schedule[k][0]
+            elif best_k == 0 and src_faster_now:
+                if total_0 is not None and total_k <= total_0 - 0.05:
+                    best_k = k
+                    best_total = total_k
+                    best_elapsed = elapsed_src
+                    best_dt = src_schedule[k][0]
+            elif best_total is not None:
+                tie_tol = 0.02 if src_faster_now else 0.10
+                if total_k < best_total - tie_tol:
+                    best_k = k
+                    best_total = total_k
+                    best_elapsed = elapsed_src
+                    best_dt = src_schedule[k][0]
+        _, step_h, rate_h, _ = src_schedule[k]
+        rem_src = max(0.0, rem_src - max(0.0, rate_h) * step_h)
+        elapsed_src += step_h
+
+    if best_k is None or best_total is None or best_elapsed is None:
+        return "not_needed", None, None, None, None, 0.0
+
+    _, _, src_rains = _simulate_schedule(rem_units, src_schedule, 0, src_open_air)
+    saving = round(stay_hours - best_total, 1)
+    if saving < 0.3 and not src_rains:
+        return "not_needed", None, None, None, None, 0.0
+
+    if best_k == 0 or (
+        total_0 is not None and not src_faster_now and total_0 <= best_total + 0.15
+    ):
+        use_tot = total_0 if total_0 is not None else best_total
+        return (
+            "now",
+            now_dt,
+            0.0,
+            round(use_tot, 1),
+            now_dt + timedelta(hours=use_tot),
+            max(0.0, round(stay_hours - use_tot, 1)),
+        )
+
+    return (
+        "later",
+        best_dt,
+        round(best_elapsed, 1),
+        round(best_total, 1),
+        now_dt + timedelta(hours=best_total),
+        max(0.0, saving),
+    )
 
 
 def compute_move_alternative_indoor(
@@ -668,12 +931,42 @@ def compute_move_alternative_indoor(
     load_type: str,
     current_remaining_hours: float,
     now_dt: datetime,
+    src_schedule: list[ScheduleSlot] | None = None,
+    src_open_air: bool = False,
 ) -> MoveAlternative:
-    """Estimate remaining time if a partially dried load moves to an indoor zone now."""
+    """Estimate remaining time and best move hour if a load moves to an indoor zone."""
     rem_units = remaining_effective_units(progress_pct) * load_factor_for(load_type)
     alt_hours_raw = estimate_indoor_hours(rem_units, dst_rate_pct_h)
     alt_hours = round(alt_hours_raw, 1)
     delta = round(alt_hours - current_remaining_hours, 1)
+    faster = delta <= -0.3
+
+    if src_schedule is not None:
+        dst_sched = build_indoor_schedule(dst_rate_pct_h, now_dt, template_schedule=src_schedule)
+        bm_timing, bm_at, bm_in, bm_tot, bm_ready, bm_sav = _optimize_move_timing(
+            rem_units=rem_units,
+            stay_hours=current_remaining_hours,
+            src_schedule=src_schedule,
+            dst_schedule=dst_sched,
+            dst_open_air=False,
+            src_open_air=src_open_air,
+            now_dt=now_dt,
+        )
+    elif faster:
+        bm_timing = "now"
+        bm_at = now_dt
+        bm_in = 0.0
+        bm_tot = alt_hours
+        bm_ready = now_dt + timedelta(hours=alt_hours_raw)
+        bm_sav = round(-delta, 1)
+    else:
+        bm_timing = "not_needed"
+        bm_at = None
+        bm_in = None
+        bm_tot = None
+        bm_ready = None
+        bm_sav = 0.0
+
     return MoveAlternative(
         zone_id=dst_spec.zone_id,
         zone_name=dst_spec.name,
@@ -681,9 +974,15 @@ def compute_move_alternative_indoor(
         time_remaining_hours=alt_hours,
         estimated_ready=now_dt + timedelta(hours=alt_hours_raw),
         delta_hours=delta,
-        faster=delta <= -0.3,
+        faster=faster,
         rain_risk=False,
         exceeds_48h=False,
+        best_move_timing=bm_timing,
+        best_move_at=bm_at,
+        best_move_in_hours=bm_in,
+        best_move_total_hours=bm_tot,
+        best_move_estimated_ready=bm_ready,
+        best_move_saving_hours=bm_sav,
     )
 
 
@@ -697,8 +996,11 @@ def compute_move_alternative_outdoor(
     current_remaining_hours: float,
     rain_prob_threshold: float,
     now_dt: datetime,
+    src_schedule: list[ScheduleSlot] | None = None,
+    src_open_air: bool = False,
+    src_indoor_rate: float | None = None,
 ) -> MoveAlternative:
-    """Estimate remaining time if a partially dried load moves to an outdoor zone now."""
+    """Estimate remaining time and best move hour if a load moves to an outdoor zone."""
     rem_units = remaining_effective_units(progress_pct) * load_factor_for(load_type)
     sim = simulate_outdoor_drying(
         remaining_units_normal=rem_units,
@@ -718,6 +1020,40 @@ def compute_move_alternative_outdoor(
         dst_current.is_raining or rain_soon
     ) and dst_spec.zone_type == ZONE_TYPE_OUTDOOR
     delta = round(alt_hours - current_remaining_hours, 1)
+    faster = delta <= -0.3
+
+    dst_sched = build_outdoor_schedule(dst_current, forecast, dst_spec, rain_prob_threshold, now_dt)
+    eff_src_sched = src_schedule
+    eff_src_open_air = src_open_air
+    if eff_src_sched is None and src_indoor_rate is not None:
+        eff_src_sched = build_indoor_schedule(src_indoor_rate, now_dt, template_schedule=dst_sched)
+        eff_src_open_air = False
+
+    if eff_src_sched is not None:
+        bm_timing, bm_at, bm_in, bm_tot, bm_ready, bm_sav = _optimize_move_timing(
+            rem_units=rem_units,
+            stay_hours=current_remaining_hours,
+            src_schedule=eff_src_sched,
+            dst_schedule=dst_sched,
+            dst_open_air=dst_spec.zone_type == ZONE_TYPE_OUTDOOR,
+            src_open_air=eff_src_open_air,
+            now_dt=now_dt,
+        )
+    elif faster and not alt_rain_risk:
+        bm_timing = "now"
+        bm_at = now_dt
+        bm_in = 0.0
+        bm_tot = alt_hours
+        bm_ready = (now_dt + timedelta(hours=sim.hours)) if not sim.exceeds_48h else None
+        bm_sav = round(-delta, 1)
+    else:
+        bm_timing = "not_needed"
+        bm_at = None
+        bm_in = None
+        bm_tot = None
+        bm_ready = None
+        bm_sav = 0.0
+
     return MoveAlternative(
         zone_id=dst_spec.zone_id,
         zone_name=dst_spec.name,
@@ -725,7 +1061,13 @@ def compute_move_alternative_outdoor(
         time_remaining_hours=alt_hours,
         estimated_ready=(now_dt + timedelta(hours=sim.hours)) if not sim.exceeds_48h else None,
         delta_hours=delta,
-        faster=delta <= -0.3,
+        faster=faster,
         rain_risk=alt_rain_risk,
         exceeds_48h=sim.exceeds_48h,
+        best_move_timing=bm_timing,
+        best_move_at=bm_at,
+        best_move_in_hours=bm_in,
+        best_move_total_hours=bm_tot,
+        best_move_estimated_ready=bm_ready,
+        best_move_saving_hours=bm_sav,
     )

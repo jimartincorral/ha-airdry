@@ -101,6 +101,8 @@ from .physics import (
     SessionState,
     ZoneSpec,
     advance_progress,
+    build_indoor_schedule,
+    build_outdoor_schedule,
     clamp,
     compute_calibration_update,
     compute_delivered_units_step,
@@ -1186,11 +1188,23 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         for event_name, payload in events_to_fire:
             self.hass.bus.async_fire(event_name, payload)
 
-        # Third pass: compute per-load move alternatives across all other zones
+        # Third pass: compute per-load move alternatives and optimal move timing across all other zones
         for sess_rt in all_session_runtimes:
             if sess_rt.progress_pct >= 100.0:
                 sess_rt.move_alternatives = []
                 continue
+            src_outdoor_sched = None
+            src_open_air = False
+            src_indoor_rate: float | None = None
+            if sess_rt.zone_id in outdoor_sim_inputs:
+                src_spec, src_out = outdoor_sim_inputs[sess_rt.zone_id]
+                src_outdoor_sched = build_outdoor_schedule(
+                    src_out, forecast, src_spec, rain_threshold, now
+                )
+                src_open_air = src_spec.zone_type == ZONE_TYPE_OUTDOOR
+            elif sess_rt.zone_id in indoor_rates:
+                src_indoor_rate = indoor_rates[sess_rt.zone_id][1]
+
             alts: list[MoveAlternative] = []
             for dst_id, (dst_spec, dst_out) in outdoor_sim_inputs.items():
                 if dst_id == sess_rt.zone_id or not outdoor_results[dst_id].available:
@@ -1205,11 +1219,17 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                         current_remaining_hours=sess_rt.time_remaining_hours,
                         rain_prob_threshold=rain_threshold,
                         now_dt=now,
+                        src_schedule=src_outdoor_sched,
+                        src_open_air=src_open_air,
+                        src_indoor_rate=src_indoor_rate,
                     )
                 )
             for dst_id, (dst_spec, dst_rate, dst_avail) in indoor_rates.items():
                 if dst_id == sess_rt.zone_id or not dst_avail:
                     continue
+                eff_in_src_sched = src_outdoor_sched
+                if eff_in_src_sched is None and src_indoor_rate is not None:
+                    eff_in_src_sched = build_indoor_schedule(src_indoor_rate, now)
                 alts.append(
                     compute_move_alternative_indoor(
                         dst_spec=dst_spec,
@@ -1218,6 +1238,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                         load_type=sess_rt.load_type,
                         current_remaining_hours=sess_rt.time_remaining_hours,
                         now_dt=now,
+                        src_schedule=eff_in_src_sched,
+                        src_open_air=src_open_air,
                     )
                 )
             alts.sort(key=lambda a: (a.rain_risk, a.time_remaining_hours))

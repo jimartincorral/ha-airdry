@@ -114,7 +114,7 @@ Import from `blueprints/automation/airdry/` (or via GitHub URL once published):
 ## Roadmap
 
 - **v1.1:** Multiple concurrent loads per zone, per-load move time alternatives (`move_alternatives`), continuous forecast interpolation with startup sensor guard, persistent microclimate bias correction, forecast caching, and censoring-safe auto-calibration from finish feedback (`just_right`, `already_dry`, `still_damp`).
-- **v1.2:** Optional spin-speed factor (`800–1600 RPM`) and washer integration presets.
+- **v1.2:** Optimal move-time crossover recommendations (`best_move_timing`, `best_move_at`, `best_move_saving_hours`) for active loads across zones, with rain safety guard.
 
 ---
 

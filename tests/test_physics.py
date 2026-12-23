@@ -429,6 +429,132 @@ class TestOutdoorSimulation(unittest.TestCase):
         self.assertLess(abs(h_1000 - h_1030), 1.0)
         self.assertLess(abs(h_1030 - h_1059), 1.0)
 
+    def test_optimal_move_time_outdoor_to_indoor_afternoon_crossover(self) -> None:
+        now = datetime(2026, 12, 23, 13, 0, tzinfo=UTC)
+        # Warm sunny afternoon (13:00-17:00) faster than indoor, then cold night from 17:00 onward
+        temps = [17.0, 18.0, 17.5, 16.5, 7.0, 5.0, 4.0, 3.0, 2.0, 2.0] + [2.0] * 14
+        rhs = [42.0, 40.0, 42.0, 45.0, 75.0, 82.0, 86.0, 90.0, 92.0, 92.0] + [92.0] * 14
+        uvs = [2.5, 2.5, 2.0, 1.5] + [0.0] * 20
+        forecast = [
+            physics.HourlyForecastPoint(
+                dt=now + timedelta(hours=i),
+                temp_c=temps[i],
+                rh_pct=rhs[i],
+                wind_kmh=8.0,
+                uv_index=uvs[i],
+                condition="sunny" if i < 4 else "clear-night",
+            )
+            for i in range(len(temps))
+        ]
+        out_spec = physics.ZoneSpec(
+            zone_id="z_out",
+            name="Terraza",
+            zone_type=const.ZONE_TYPE_OUTDOOR,
+            wind_exposure=const.WIND_PARTIAL,
+            sun_exposure=const.SUN_PARTIAL,
+        )
+        in_spec = physics.ZoneSpec(
+            zone_id="z_in",
+            name="Office",
+            zone_type=const.ZONE_TYPE_INDOOR,
+        )
+        cur_out = physics.OutdoorConditions(temp_c=17.0, rh_pct=42.0, wind_kmh=8.0, uv_index=2.5)
+        in_rate = physics.compute_indoor_rate(
+            physics.IndoorConditions(temp_c=19.5, rh_pct=50.0, outdoor_ah_gm3=6.0), 1.0
+        )
+        rem_units = physics.remaining_effective_units(10.0) * physics.load_factor_for(const.LOAD_HEAVY)
+        stay_hours = physics.simulate_outdoor_drying(
+            rem_units, cur_out, forecast, out_spec, now_dt=now
+        ).hours
+        src_sched = physics.build_outdoor_schedule(cur_out, forecast, out_spec, 60, now)
+        alt = physics.compute_move_alternative_indoor(
+            dst_spec=in_spec,
+            dst_rate_pct_h=in_rate,
+            progress_pct=10.0,
+            load_type=const.LOAD_HEAVY,
+            current_remaining_hours=stay_hours,
+            now_dt=now,
+            src_schedule=src_sched,
+            src_open_air=True,
+        )
+        self.assertEqual(alt.best_move_timing, "later")
+        self.assertIsNotNone(alt.best_move_at)
+        self.assertEqual(alt.best_move_at.hour, 17)
+        self.assertLess(alt.best_move_total_hours, alt.time_remaining_hours)
+        self.assertGreater(alt.best_move_saving_hours, 2.0)
+
+    def test_optimal_move_time_indoor_to_outdoor_morning_and_rain_guard(self) -> None:
+        now = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+        # Cold damp morning (08:00-11:00), then warm sunny windy terrace from 11:00 onward
+        temps = [6.0, 7.0, 8.0, 19.0, 21.0, 22.0, 22.0, 21.0, 20.0, 18.0] + [16.0] * 14
+        rhs = [88.0, 84.0, 78.0, 38.0, 34.0, 32.0, 32.0, 35.0, 40.0, 45.0] + [50.0] * 14
+        uvs = [0.0, 0.2, 0.8, 3.0, 4.0, 4.0, 3.5, 2.5, 1.5, 0.5] + [0.0] * 14
+        dry_fc = [
+            physics.HourlyForecastPoint(
+                dt=now + timedelta(hours=i),
+                temp_c=temps[i],
+                rh_pct=rhs[i],
+                wind_kmh=10.0 if i >= 3 else 2.0,
+                uv_index=uvs[i],
+                condition="sunny" if i >= 3 else "cloudy",
+            )
+            for i in range(len(temps))
+        ]
+        out_spec = physics.ZoneSpec(
+            zone_id="z_out",
+            name="Terraza",
+            zone_type=const.ZONE_TYPE_OUTDOOR,
+            wind_exposure=const.WIND_PARTIAL,
+            sun_exposure=const.SUN_PARTIAL,
+        )
+        cur_out = physics.OutdoorConditions(temp_c=6.0, rh_pct=88.0, wind_kmh=2.0, uv_index=0.0)
+        in_rate = physics.compute_indoor_rate(
+            physics.IndoorConditions(temp_c=19.0, rh_pct=58.0, outdoor_ah_gm3=6.0), 1.0
+        )
+        rem_units = physics.remaining_effective_units(0.0) * physics.load_factor_for(const.LOAD_NORMAL)
+        stay_hours = physics.estimate_indoor_hours(rem_units, in_rate)
+
+        alt_dry = physics.compute_move_alternative_outdoor(
+            dst_spec=out_spec,
+            dst_current=cur_out,
+            forecast=dry_fc,
+            progress_pct=0.0,
+            load_type=const.LOAD_NORMAL,
+            current_remaining_hours=stay_hours,
+            rain_prob_threshold=60.0,
+            now_dt=now,
+            src_indoor_rate=in_rate,
+        )
+        self.assertEqual(alt_dry.best_move_timing, "later")
+        self.assertIsNotNone(alt_dry.best_move_at)
+        self.assertEqual(alt_dry.best_move_at.hour, 11)
+
+        # Rain arrives at 13:00 and lasts through the afternoon -> never recommend moving out into rain
+        rain_fc = [
+            physics.HourlyForecastPoint(
+                dt=p.dt,
+                temp_c=p.temp_c,
+                rh_pct=92.0 if i >= 5 else p.rh_pct,
+                wind_kmh=p.wind_kmh,
+                uv_index=0.0 if i >= 5 else p.uv_index,
+                condition="rainy" if i >= 5 else p.condition,
+                precipitation_probability=90.0 if i >= 5 else 0.0,
+            )
+            for i, p in enumerate(dry_fc)
+        ]
+        alt_rain = physics.compute_move_alternative_outdoor(
+            dst_spec=out_spec,
+            dst_current=cur_out,
+            forecast=rain_fc,
+            progress_pct=0.0,
+            load_type=const.LOAD_NORMAL,
+            current_remaining_hours=stay_hours,
+            rain_prob_threshold=60.0,
+            now_dt=now,
+            src_indoor_rate=in_rate,
+        )
+        self.assertEqual(alt_rain.best_move_timing, "not_needed")
+
 
 if __name__ == "__main__":
     unittest.main()
