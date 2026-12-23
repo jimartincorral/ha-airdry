@@ -8,8 +8,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+import voluptuous as vol
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import ServiceValidationError
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_capture_events,
@@ -18,7 +20,17 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.airdry.const import DOMAIN
 
-from .common import WEATHER, FakeWeather, set_room, setup_hub, zone, zone_data, zone_id
+from .common import (
+    WEATHER,
+    FakeWeather,
+    advance,
+    advance_until_dry,
+    set_room,
+    setup_hub,
+    zone,
+    zone_data,
+    zone_id,
+)
 
 
 async def _terrace_and_laundry(hass: HomeAssistant) -> MockConfigEntry:
@@ -153,6 +165,76 @@ async def test_load_selector_is_for_the_next_load(
     assert _loads() == ["light", "heavy"]
     await _select("delicate")
     assert _loads() == ["light", "heavy"]
+
+
+async def _update_load(hass: HomeAssistant, **data: Any) -> dict[str, Any]:
+    return await hass.services.async_call(
+        DOMAIN, "update_load", data, blocking=True, return_response=True
+    )
+
+
+async def test_correcting_the_load_type(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory
+) -> None:
+    """A corrected load ends up like one that had the right type from the start."""
+    entry = await setup_hub(hass, zone("Terrace", "outdoor"), zone("Balcony", "outdoor"))
+    coordinator = entry.runtime_data
+    await coordinator.async_start_drying("Terrace", load_type="heavy", initial_progress=20)
+    await coordinator.async_start_drying("Balcony", load_type="light", initial_progress=20)
+    await advance(hass, freezer, entry, 60)
+    freezer.tick(timedelta(minutes=5))
+
+    result = await _update_load(hass, zone="Balcony", load_type="heavy")
+
+    right, corrected = (zone_data(entry, n).sessions[0] for n in ("Terrace", "Balcony"))
+    assert result["session"]["load_type"] == corrected.load_type == "heavy"
+    assert corrected.progress_pct == pytest.approx(right.progress_pct, abs=0.1)
+    assert corrected.delivered_units == pytest.approx(right.delivered_units, abs=0.1)
+    assert corrected.time_remaining_hours == right.time_remaining_hours
+    # The selection for the next load stays
+    assert hass.states.get("select.balcony_load_type").state == "light"
+
+
+async def test_corrected_load_is_announced_again(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory
+) -> None:
+    entry = await _terrace_and_laundry(hass)
+    dry_events = async_capture_events(hass, "airdry_estimated_dry")
+    await entry.runtime_data.async_start_drying("Terrace", load_type="light")
+    await advance_until_dry(hass, freezer, entry, "Terrace")
+    assert len(dry_events) == 1
+
+    await _update_load(hass, zone="Terrace", load_type="heavy")
+    assert zone_data(entry, "Terrace").status == "drying"
+    # What it was started with survives a restart
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await advance_until_dry(hass, freezer, entry, "Terrace")
+    await hass.async_block_till_done()
+    assert len(dry_events) == 2
+
+
+async def test_choosing_the_load_to_update(hass: HomeAssistant, weather: FakeWeather) -> None:
+    entry = await _terrace_and_laundry(hass)
+    coordinator = entry.runtime_data
+    with pytest.raises(ServiceValidationError, match="No active drying session"):
+        await _update_load(hass, zone="Terrace", load_type="light")
+
+    first = await coordinator.async_start_drying("Terrace", label="Towels")
+    result = await _update_load(hass, zone="Terrace", label="Sheets")
+    assert result["session"]["label"] == "Sheets"
+    assert result["session"]["load_type"] == "normal"
+
+    await coordinator.async_start_drying("Terrace")
+    with pytest.raises(ServiceValidationError, match="session_id is required"):
+        await _update_load(hass, zone="Terrace", label="Shirts")
+    result = await _update_load(
+        hass, session_id=first["session"]["session_id"], load_type="delicate", label=""
+    )
+    assert result["session"]["label"] is None
+    assert [s.load_type for s in zone_data(entry, "Terrace").sessions] == ["delicate", "normal"]
+
+    with pytest.raises(vol.Invalid):
+        await _update_load(hass, zone="Terrace")
 
 
 async def test_moving_a_load_keeps_the_selection(

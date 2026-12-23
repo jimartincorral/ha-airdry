@@ -121,6 +121,7 @@ from .physics import (
     compute_move_alternative_indoor,
     compute_move_alternative_outdoor,
     compute_psychrometrics,
+    correct_load_type,
     estimate_indoor_schedule_hours,
     load_factor_for,
     ready_at,
@@ -1616,13 +1617,15 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
         now = dt_util.utcnow()
         init_p = clamp(float(initial_progress), 0.0, 100.0)
+        initial_units = max(0.0, TOTAL_EFFECTIVE_UNITS - remaining_effective_units(init_p))
         new_session = SessionState(
             session_id=uuid4().hex[:8],
             label=str(label).strip() if label else None,
             started_at=now,
             load_type=chosen_load,
             progress_pct=init_p,
-            delivered_units=max(0.0, TOTAL_EFFECTIVE_UNITS - remaining_effective_units(init_p)),
+            initial_units=initial_units,
+            delivered_units=initial_units,
             last_tick_at=now,
         )
         for session in replaced:
@@ -1732,6 +1735,44 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             **self.build_evaluation_payload(dst_id),
             "session": sess_rt,
         }
+
+    async def async_update_load(
+        self,
+        zone_id: str | None = None,
+        session_id: str | None = None,
+        load_type: str | None = None,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        """Correct the type or label of an active load. An empty label removes it."""
+        if session_id:
+            resolved_id, session = self.find_session(session_id)
+            if zone_id is not None and self.resolve_zone_id(zone_id) != resolved_id:
+                raise ServiceValidationError(f"Session {session_id} is not in zone {zone_id}")
+        elif zone_id:
+            resolved_id = self.resolve_zone_id(zone_id)
+            zone_sessions = self.store.sessions.get(resolved_id, [])
+            if not zone_sessions:
+                raise ServiceValidationError(f"No active drying session in zone: {zone_id}")
+            if len(zone_sessions) > 1:
+                raise ServiceValidationError(
+                    f"Zone {zone_id} has several loads, so session_id is required"
+                )
+            session = zone_sessions[0]
+        else:
+            raise ServiceValidationError("Either zone or session_id is required")
+
+        if load_type is not None:
+            self._credit_drying(session, resolved_id, dt_util.utcnow())
+            correct_load_type(session, load_type)
+        if label is not None:
+            session.label = label.strip() or None
+        await self.store.async_save()
+        self._save_now_marker()
+        await self.async_refresh()
+        sess_rt = next(
+            s for s in self.data.zones[resolved_id].sessions if s.session_id == session.session_id
+        )
+        return {**self.build_evaluation_payload(resolved_id), "session": sess_rt.as_dict()}
 
     async def async_finish_drying(
         self,

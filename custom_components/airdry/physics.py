@@ -142,6 +142,7 @@ class SessionState:
     session_id: str = ""
     label: str | None = None
     delivered_units: float = 0.0
+    initial_units: float = 0.0  # Part of delivered_units it was started with
     units_before_move: float = 0.0  # Part of delivered_units from earlier zones
     rain_clear_since: datetime | None = None  # Not stored; a restart restarts the wait
 
@@ -670,7 +671,28 @@ def advance_session(
     session.delivered_units = TOTAL_EFFECTIVE_UNITS - remaining_effective_units(
         session.progress_pct
     )
+    session.initial_units = min(session.initial_units, session.delivered_units)
     session.units_before_move = min(session.units_before_move, session.delivered_units)
+    if session.progress_pct < 100.0:
+        session.dry_event_sent = False
+
+
+def correct_load_type(session: SessionState, load_type: str) -> None:
+    """Change the type of a load as if it had been this type from the start.
+
+    The same drying gets a thicker load less far. The progress it was started with
+    was given in percent, so that stays.
+    """
+    if load_type == session.load_type:
+        return
+    ratio = load_factor_for(session.load_type) / load_factor_for(load_type)
+    initial = session.initial_units
+    session.load_type = load_type
+    session.delivered_units = initial + (session.delivered_units - initial) * ratio
+    session.units_before_move = initial + max(0.0, session.units_before_move - initial) * ratio
+    session.progress_pct = progress_from_remaining_units(
+        TOTAL_EFFECTIVE_UNITS - session.delivered_units
+    )
     if session.progress_pct < 100.0:
         session.dry_event_sent = False
 

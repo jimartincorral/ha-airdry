@@ -43,6 +43,7 @@ def _parse_session(payload: dict[str, Any]) -> SessionState | None:
         load_type=str(payload.get("load_type", LOAD_NORMAL)),
         progress_pct=progress_pct,
         delivered_units=delivered_units,
+        initial_units=max(0.0, float(payload.get("initial_units", 0.0))),
         units_before_move=max(0.0, float(payload.get("units_before_move", 0.0))),
         last_tick_at=dt_util.as_utc(last_tick_at) if last_tick_at else None,
         dry_event_sent=bool(payload.get("dry_event_sent", False)),
@@ -129,6 +130,7 @@ class AirDryStore:
                         "load_type": session.load_type,
                         "progress_pct": round(session.progress_pct, 2),
                         "delivered_units": round(session.delivered_units, 3),
+                        "initial_units": round(session.initial_units, 3),
                         "units_before_move": round(session.units_before_move, 3),
                         "last_tick_at": (
                             session.last_tick_at.isoformat() if session.last_tick_at else None

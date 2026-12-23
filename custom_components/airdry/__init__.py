@@ -33,6 +33,7 @@ from .const import (
     SERVICE_MOVE_DRYING,
     SERVICE_RESET_CALIBRATION,
     SERVICE_START_DRYING,
+    SERVICE_UPDATE_LOAD,
 )
 from .coordinator import AirDryCoordinator, select_best_zone
 from .storage import AirDryStore
@@ -76,6 +77,18 @@ _SERVICE_FINISH_SCHEMA = vol.Schema(
         vol.Optional(ATTR_FEEDBACK, default=FEEDBACK_NONE): vol.In(FEEDBACK_OPTIONS),
         vol.Optional(ATTR_ENTRY_ID): cv.string,
     }
+)
+_SERVICE_UPDATE_LOAD_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Optional(ATTR_ZONE): cv.string,
+            vol.Optional(ATTR_SESSION_ID): cv.string,
+            vol.Optional(ATTR_LOAD_TYPE): vol.In(LOAD_TYPES),
+            vol.Optional(ATTR_LABEL): cv.string,
+            vol.Optional(ATTR_ENTRY_ID): cv.string,
+        }
+    ),
+    cv.has_at_least_one_key(ATTR_LOAD_TYPE, ATTR_LABEL),
 )
 _SERVICE_EVALUATE_SCHEMA = vol.Schema(
     {
@@ -204,6 +217,22 @@ async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
             feedback=call.data.get(ATTR_FEEDBACK, FEEDBACK_NONE),
         )
 
+    async def _handle_update_load(call: ServiceCall) -> ServiceResponse:
+        zone_ref = call.data.get(ATTR_ZONE)
+        session_id = call.data.get(ATTR_SESSION_ID)
+        coord = _resolve_coordinator(
+            hass,
+            call.data.get(ATTR_ENTRY_ID),
+            zone_ref=zone_ref,
+            session_id=session_id,
+        )
+        return await coord.async_update_load(
+            zone_id=zone_ref,
+            session_id=session_id,
+            load_type=call.data.get(ATTR_LOAD_TYPE),
+            label=call.data.get(ATTR_LABEL),
+        )
+
     async def _handle_evaluate(call: ServiceCall) -> ServiceResponse:
         zone_ref = call.data.get(ATTR_ZONE)
         entry_id = call.data.get(ATTR_ENTRY_ID)
@@ -251,6 +280,14 @@ async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
             SERVICE_FINISH_DRYING,
             _handle_finish,
             schema=_SERVICE_FINISH_SCHEMA,
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+    if not hass.services.has_service(DOMAIN, SERVICE_UPDATE_LOAD):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_UPDATE_LOAD,
+            _handle_update_load,
+            schema=_SERVICE_UPDATE_LOAD_SCHEMA,
             supports_response=SupportsResponse.OPTIONAL,
         )
     if not hass.services.has_service(DOMAIN, SERVICE_EVALUATE):

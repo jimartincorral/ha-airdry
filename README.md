@@ -78,7 +78,7 @@ After creating the hub, click **Add drying zone** to add any number of zones:
 | `binary_sensor.<zone>_drying_active` | `running` | `on` while a session is active. |
 | `binary_sensor.<zone>_rain_risk` | `problem` | Outdoor zones only. |
 | `binary_sensor.<zone>_mold_risk` | `moisture` | Indoor zones only. |
-| `select.<zone>_load_type` | `select` | Type of the next load: `light`, `normal`, `heavy`, `delicate`. Loads already drying keep theirs. |
+| `select.<zone>_load_type` | `select` | Type of the next load: `light`, `normal`, `heavy`, `delicate`. Loads already drying keep theirs; use `airdry.update_load` to correct one. |
 | `button.<zone>_start_drying` | `button` | Start a session using the selected load type. |
 | `button.<zone>_mark_dry` | `button` | Close the active session. |
 | `switch.<zone>_manual_boost` | `switch` | Created only if non-integrated AC/fan option is enabled. |
@@ -94,6 +94,7 @@ After creating the hub, click **Add drying zone** to add any number of zones:
 - `airdry.start_drying` — start a new load (`zone`, optional `load_type`, `initial_progress`, `label`, `replace_existing`). Supports optional response. Replaced loads fire `airdry_session_finished` with `replaced: true`.
 - `airdry.move_drying` — move a load (`to_zone`, plus `session_id` or `from_zone`) keeping progress, delivered units, and start time.
 - `airdry.finish_drying` — close a load (`session_id` or `zone`, optional censoring-safe `feedback`: `none` / `just_right` / `already_dry` / `still_damp`) and return elapsed time, final progress, and calibration result.
+- `airdry.update_load` — correct a load's `load_type` or `label` (`session_id`, or `zone` if it has only one load). Its progress is recalculated for the new type.
 - `airdry.evaluate` — refresh forecasts/sensors and return detailed JSON metrics, active `sessions`, and advice for one or all zones (`SupportsResponse.ONLY`). With several hubs, it covers all of them unless you set `entry_id`; each zone and session has its hub's `entry_id`.
 - `airdry.apply_recommended_action` — run a suggested climate action (`zone`, optional `action_type`).
 - `airdry.reset_calibration` — reset a zone's learned auto-calibration factor back to `1.0`.

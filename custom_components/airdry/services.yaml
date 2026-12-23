@@ -118,6 +118,47 @@ finish_drying:
       selector:
         text:
 
+update_load:
+  name: Update load
+  description: Correct the type or label of an active drying load. Its progress is recalculated for the new type.
+  fields:
+    zone:
+      name: Zone
+      description: Drying zone name or subentry ID. Enough if the zone has only one load.
+      required: false
+      example: Terrace
+      selector:
+        text:
+    session_id:
+      name: Session ID
+      description: Load session ID to update. Required if the zone has several loads.
+      required: false
+      selector:
+        text:
+    load_type:
+      name: Load type
+      description: The load's actual type.
+      required: false
+      selector:
+        select:
+          options:
+            - light
+            - normal
+            - heavy
+            - delicate
+    label:
+      name: Load label
+      description: New label for the load. Leave the text empty to remove the label.
+      required: false
+      selector:
+        text:
+    entry_id:
+      name: Hub entry ID
+      description: Optional config entry ID when multiple AirDry hubs are configured.
+      required: false
+      selector:
+        text:
+
 evaluate:
   name: Evaluate zones
   description: Refresh forecasts/sensors and return psychrometric metrics, drying estimates, active sessions, and structured advice.
