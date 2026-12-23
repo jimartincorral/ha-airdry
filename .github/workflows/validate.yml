@@ -24,17 +24,44 @@ jobs:
         with:
           category: integration
 
-  test:
-    name: Lint & Unit Tests
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: Install dev tools
-        run: pip install pytest ruff pyyaml
-      - name: Run ruff
-        run: ruff check .
+          python-version: "3.13"
+      - run: pip install ruff
+      - run: ruff check .
+
+  test:
+    name: Tests (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Keep in sync with "homeassistant" in hacs.json. Each release of the
+          # test package pins exactly one Home Assistant version. That Home
+          # Assistant's aiodns does not work with pycares 5.
+          - name: minimum HA 2025.6.0
+            python-version: "3.13"
+            packages: pytest-homeassistant-custom-component==0.13.251 pycares<5
+          - name: latest HA
+            python-version: "3.14"
+            packages: pytest-homeassistant-custom-component
+    env:
+      PACKAGES: ${{ matrix.packages }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install Home Assistant and test tools
+        run: |
+          pip install $PACKAGES
+          # Move transitive dependencies to the versions Home Assistant ships with
+          pip install $PACKAGES -c "$(python -c 'import homeassistant; print(homeassistant.__path__[0])')/package_constraints.txt"
       - name: Run tests
-        run: pytest -v
+        run: pytest

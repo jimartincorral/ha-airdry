@@ -18,7 +18,12 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .advisor import AdviceResult, RecommendedAction, evaluate_indoor_advice, evaluate_outdoor_advice
+from .advisor import (
+    AdviceResult,
+    RecommendedAction,
+    evaluate_indoor_advice,
+    evaluate_outdoor_advice,
+)
 from .const import (
     ACTION_AC_DRY,
     ACTION_AC_HEAT,
@@ -56,7 +61,6 @@ from .const import (
     DEFAULT_CALIBRATION_FACTOR,
     DEFAULT_MOLD_RH_THRESHOLD,
     DEFAULT_RAIN_PROB_THRESHOLD,
-    DEFAULT_TARGET_AC_HEAT_TEMP,
     DEFAULT_TARGET_HEATING_TEMP,
     DEFAULT_UPDATE_INTERVAL,
     DEFAULT_WIND_GUST_THRESHOLD,
@@ -102,7 +106,6 @@ from .physics import (
     WeeklyScheduleBlocks,
     ZoneSpec,
     advance_progress,
-    build_indoor_schedule,
     build_indoor_schedule_from_conditions,
     build_outdoor_schedule,
     clamp,
@@ -112,7 +115,6 @@ from .physics import (
     compute_move_alternative_indoor,
     compute_move_alternative_outdoor,
     compute_psychrometrics,
-    estimate_indoor_hours,
     estimate_indoor_schedule_hours,
     load_factor_for,
     remaining_effective_units,

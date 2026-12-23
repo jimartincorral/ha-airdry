@@ -121,8 +121,14 @@ Import from `blueprints/automation/airdry/` (or via GitHub URL once published):
 
 ## Development
 
+Requires Python 3.13 or newer.
+
 ```bash
-python3 -m unittest discover -s tests -t . -v
+pip install -r requirements_test.txt
+ruff check .
+pytest
 ```
+
+`tests/` holds fast unit tests for the physics and advice modules. `tests/ha/` runs the integration inside a real Home Assistant instance.
 
 Licensed under the [MIT License](LICENSE).

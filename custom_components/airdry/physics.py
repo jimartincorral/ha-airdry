@@ -248,10 +248,9 @@ def compute_indoor_rate(
     psy = compute_psychrometrics(cond.temp_c, cond.rh_pct)
     delta_ah = psy.absolute_humidity_gm3 - cond.outdoor_ah_gm3
 
+    f_air = 1.00
     if cond.window_open:
         f_air = 1.30 if delta_ah > 0.5 else 1.12
-    else:
-        f_air = 1.00
 
     # Combine active drying equipment with a physical cap to avoid runaway estimates
     f_equip = 1.00
