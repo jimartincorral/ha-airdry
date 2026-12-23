@@ -148,16 +148,20 @@ class AirDryStore:
         }
         await self._store.async_save(payload)
 
-    def prune_unknown_zones(self, valid_zone_ids: set[str]) -> bool:
-        """Remove entries belonging to deleted zone subentries."""
+    async def async_remove(self) -> None:
+        """Delete the file from disk."""
+        await self._store.async_remove()
+
+    def prune_unknown_zones(self, valid_zone_ids: set[str], boost_zone_ids: set[str]) -> bool:
+        """Remove entries of deleted zones, and boosts of zones without a boost switch."""
         changed = False
-        for store_dict in (
-            self.sessions,
-            self.load_types,
-            self.manual_boosts,
-            self.auto_calibration,
+        for store_dict, valid_ids in (
+            (self.sessions, valid_zone_ids),
+            (self.load_types, valid_zone_ids),
+            (self.manual_boosts, valid_zone_ids & boost_zone_ids),
+            (self.auto_calibration, valid_zone_ids),
         ):
-            stale = [zid for zid in store_dict if zid not in valid_zone_ids]
+            stale = [zid for zid in store_dict if zid not in valid_ids]
             for zid in stale:
                 store_dict.pop(zid, None)
                 changed = True

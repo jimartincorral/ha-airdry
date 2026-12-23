@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -56,6 +59,7 @@ from .const import (
     CONF_WIND_GUST_THRESHOLD,
     CONF_WINDOW_SENSORS,
     CONF_ZONE_TYPE,
+    DEBOUNCE_MAX_WAIT_SECONDS,
     DEBOUNCE_SECONDS,
     DEFAULT_AUTO_CALIBRATION,
     DEFAULT_CALIBRATION_FACTOR,
@@ -119,6 +123,7 @@ from .physics import (
     compute_psychrometrics,
     estimate_indoor_schedule_hours,
     load_factor_for,
+    ready_at,
     remaining_effective_units,
     simulate_outdoor_drying,
     upcoming_forecast,
@@ -226,6 +231,7 @@ class ZoneRuntimeData:
     suggested_area: str | None
     status: str
     load_type: str
+    next_load_type: str
     session_active: bool
     active_loads_count: int
     sessions: list[SessionRuntimeData]
@@ -267,6 +273,27 @@ class AirDryData:
     outdoor_conditions: OutdoorConditions
 
 
+def _elapsed_hours(session: SessionState, now: datetime) -> float:
+    return round(max(0.0, (now - session.started_at).total_seconds() / 3600.0), 2)
+
+
+def _all_ready_at(sessions: list[SessionRuntimeData]) -> datetime | None:
+    """Return when every load still drying will be dry, or None if that's unknown."""
+    ready = [s.estimated_ready for s in sessions if s.progress_pct < 100.0]
+    if not ready or None in ready:
+        return None
+    return max(ready)
+
+
+def select_best_zone(zones: Iterable[ZoneRuntimeData]) -> ZoneRuntimeData | None:
+    """Return the fastest zone with readings, preferring ones without rain risk."""
+    return min(
+        (zone for zone in zones if zone.available),
+        key=lambda zone: (zone.advice.rain_risk, zone.estimate_normal_hours),
+        default=None,
+    )
+
+
 class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
     """Coordinate sensor reads, weather forecasts, multi-load sessions, and advice."""
 
@@ -283,6 +310,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         )
         self._unsub_listeners: list[Callable[[], None]] = []
         self._unsub_debounce: Callable[[], None] | None = None
+        self._debounce_deadline: float | None = None
         self._unsub_startup_retry: Callable[[], None] | None = None
         self._started_at: datetime = dt_util.utcnow()
         self._last_sensor_values: dict[str, tuple[datetime, float]] = {}
@@ -290,6 +318,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         self._schedule_cache: dict[str, tuple[datetime, WeeklyScheduleBlocks]] = {}
         self._force_forecast_refresh: bool = False
         self._last_passive_save: datetime | None = None
+        self._update_lock = asyncio.Lock()
+        # Per zone with readings: drying rate, and whether loads are getting wet
+        self._zone_rates: dict[str, tuple[float, bool]] = {}
 
     def _option(self, key: str, default: Any) -> Any:
         if key in self.entry.options:
@@ -347,8 +378,11 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
     async def async_initialize(self) -> None:
         """Load persisted store data and attach state listeners."""
         await self.store.async_load()
-        valid_ids = {sub.subentry_id for sub in self._zone_subentries()}
-        if self.store.prune_unknown_zones(valid_ids):
+        zones = self._zone_subentries()
+        if self.store.prune_unknown_zones(
+            {sub.subentry_id for sub in zones},
+            {sub.subentry_id for sub in zones if sub.data.get(CONF_HAS_MANUAL_BOOST)},
+        ):
             await self.store.async_save()
         self._register_listeners()
 
@@ -363,17 +397,22 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
     @callback
     def _handle_state_event(self, _event: Event) -> None:
+        # Wait until the sensors are quiet, but not forever: some never are
+        now = monotonic()
         if self._unsub_debounce is not None:
             self._unsub_debounce()
+        if self._debounce_deadline is None:
+            self._debounce_deadline = now + DEBOUNCE_MAX_WAIT_SECONDS
         self._unsub_debounce = async_call_later(
             self.hass,
-            DEBOUNCE_SECONDS,
+            clamp(self._debounce_deadline - now, 0.0, DEBOUNCE_SECONDS),
             self._async_debounced_refresh,
         )
 
     @callback
     def _async_debounced_refresh(self, _now: datetime) -> None:
         self._unsub_debounce = None
+        self._debounce_deadline = None
         self.hass.async_create_task(self.async_request_refresh())
 
     @callback
@@ -382,6 +421,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         if self._unsub_debounce is not None:
             self._unsub_debounce()
             self._unsub_debounce = None
+            self._debounce_deadline = None
         if self._unsub_startup_retry is not None:
             self._unsub_startup_retry()
             self._unsub_startup_retry = None
@@ -556,12 +596,11 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             try:
                 hh = int(parts[0])
                 mm = int(parts[1])
-                ss = int(parts[2]) if len(parts) >= 3 else 0
+                ss = float(parts[2]) if len(parts) >= 3 else 0.0
             except ValueError:
                 return None
-            if hh == 24 and mm == 0 and ss == 0:
-                return 86400
-            return hh * 3600 + mm * 60 + ss
+            # A block until midnight ends at 23:59:59.999999
+            return math.ceil(hh * 3600 + mm * 60 + ss)
 
         parsed: WeeklyScheduleBlocks = {}
         for day, ranges in raw_sched.items():
@@ -653,7 +692,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             else ""
         )
         condition = cond_primary or cond_fallback
-        is_raining = cond_primary in RAIN_CONDITIONS or cond_fallback in RAIN_CONDITIONS
+        is_raining = condition in RAIN_CONDITIONS
 
         sun_state = self.hass.states.get("sun.sun")
         sun_elev = (
@@ -682,6 +721,33 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             waiting,
         )
 
+    def _set_zone_rate(
+        self, zone_id: str, available: bool, rate_pct_h: float, getting_wet: bool
+    ) -> None:
+        if available:
+            self._zone_rates[zone_id] = (rate_pct_h, getting_wet)
+        else:
+            self._zone_rates.pop(zone_id, None)
+
+    def _credit_drying(self, session: SessionState, zone_id: str, now: datetime) -> bool:
+        """Count the time since the last credit at the zone's rate; return whether it changed.
+
+        Without readings the time stays open, and counts once they are back.
+        """
+        if zone_id not in self._zone_rates:
+            return False
+        rate_pct_h, getting_wet = self._zone_rates[zone_id]
+        delta_min = 0.0
+        if session.last_tick_at is not None:
+            delta_min = clamp(
+                (now - session.last_tick_at).total_seconds() / 60.0, 0.0, MAX_DELTA_MINUTES
+            )
+        session.last_tick_at = now
+        if delta_min <= 0.0:
+            return False
+        advance_session(session, rate_pct_h, delta_min, is_getting_wet=getting_wet)
+        return True
+
     def _next_sunset(self) -> datetime | None:
         sun_state = self.hass.states.get("sun.sun")
         if sun_state is None or sun_state.state != "above_horizon":
@@ -698,6 +764,11 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         return entry.name if entry else None
 
     async def _async_update_data(self) -> AirDryData:
+        # Overlapping updates would count the same drying time twice
+        async with self._update_lock:
+            return await self._async_update_snapshot()
+
+    async def _async_update_snapshot(self) -> AirDryData:
         now = dt_util.utcnow()
         weather_id = self.entry.data.get(CONF_WEATHER_ENTITY)
         fallback_id = self.entry.data.get(CONF_FALLBACK_WEATHER_ENTITY)
@@ -780,9 +851,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             outdoor_sim_inputs[spec.zone_id] = (spec, zone_out)
             psy = compute_psychrometrics(zone_out.temp_c, zone_out.rh_pct)
 
-            load_type = self.store.load_types.get(spec.zone_id, default_load)
-            if load_type not in LOAD_TYPES:
-                load_type = LOAD_NORMAL
+            next_load_type = self.store.load_types.get(spec.zone_id, default_load)
+            if next_load_type not in LOAD_TYPES:
+                next_load_type = LOAD_NORMAL
 
             sim_normal = simulate_outdoor_drying(
                 remaining_units_normal=TOTAL_EFFECTIVE_UNITS,
@@ -793,6 +864,12 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 now_dt=now,
             )
 
+            self._set_zone_rate(
+                spec.zone_id,
+                zone_available,
+                sim_normal.current_rate_pct_h,
+                zone_out.is_raining and zone_type == ZONE_TYPE_OUTDOOR,
+            )
             zone_sessions = self.store.sessions.get(spec.zone_id, [])
             session_runtimes: list[SessionRuntimeData] = []
             sim_for_attrs = sim_normal
@@ -804,23 +881,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     if not session.session_id:
                         session.session_id = uuid4().hex[:8]
                         important_dirty = True
-                    if session.last_tick_at is not None and zone_available:
-                        delta_min = clamp(
-                            (now - session.last_tick_at).total_seconds() / 60.0,
-                            0.0,
-                            MAX_DELTA_MINUTES,
-                        )
-                        if delta_min > 0:
-                            getting_wet = zone_out.is_raining and zone_type == ZONE_TYPE_OUTDOOR
-                            advance_session(
-                                session,
-                                sim_normal.current_rate_pct_h,
-                                delta_min,
-                                is_getting_wet=getting_wet,
-                            )
-                            store_dirty = True
-                    if zone_available:
-                        session.last_tick_at = now
+                    if self._credit_drying(session, spec.zone_id, now):
+                        store_dirty = True
                     rem_units = remaining_effective_units(session.progress_pct) * load_factor_for(
                         session.load_type
                     )
@@ -832,12 +894,10 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                         rain_prob_threshold=rain_threshold,
                         now_dt=now,
                     )
-                    s_ready = (
-                        now + timedelta(hours=sim_sess.hours)
-                        if session.progress_pct < 100.0
-                        else now
+                    s_ready = ready_at(now, sim_sess.hours)
+                    s_after_sunset = next_sunset is not None and (
+                        s_ready is None or s_ready > next_sunset
                     )
-                    s_after_sunset = next_sunset is not None and s_ready > next_sunset
                     s_advice = evaluate_outdoor_advice(
                         zone_out,
                         psy,
@@ -961,10 +1021,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 all_session_runtimes.extend(session_runtimes)
                 progress_pct = min(s.progress_pct for s in session_runtimes)
                 time_remaining = max(s.time_remaining_hours for s in session_runtimes)
-                ready_candidates = [
-                    s.estimated_ready for s in session_runtimes if s.estimated_ready is not None
-                ]
-                estimated_ready = max(ready_candidates) if ready_candidates else None
+                estimated_ready = _all_ready_at(session_runtimes)
                 started_at = min(s.started_at for s in session_runtimes)
                 load_type = (
                     session_runtimes[0].load_type
@@ -978,6 +1035,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 else:
                     status = STATUS_DRYING
             else:
+                load_type = next_load_type
                 progress_pct = 0.0
                 time_remaining = None
                 estimated_ready = None
@@ -1011,6 +1069,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 suggested_area=self._area_name_for(sub.data.get(CONF_AREA_ID)),
                 status=status,
                 load_type=load_type,
+                next_load_type=next_load_type,
                 session_active=bool(session_runtimes),
                 active_loads_count=len(session_runtimes),
                 sessions=session_runtimes,
@@ -1201,10 +1260,11 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 boost_sched,
             )
 
-            load_type = self.store.load_types.get(spec.zone_id, default_load)
-            if load_type not in LOAD_TYPES:
-                load_type = LOAD_NORMAL
+            next_load_type = self.store.load_types.get(spec.zone_id, default_load)
+            if next_load_type not in LOAD_TYPES:
+                next_load_type = LOAD_NORMAL
 
+            self._set_zone_rate(spec.zone_id, available, rate, False)
             zone_sessions = self.store.sessions.get(spec.zone_id, [])
             session_runtimes: list[SessionRuntimeData] = []
 
@@ -1213,32 +1273,19 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     if not session.session_id:
                         session.session_id = uuid4().hex[:8]
                         important_dirty = True
-                    if session.last_tick_at is not None and available:
-                        delta_min = clamp(
-                            (now - session.last_tick_at).total_seconds() / 60.0,
-                            0.0,
-                            MAX_DELTA_MINUTES,
-                        )
-                        if delta_min > 0:
-                            advance_session(session, rate, delta_min)
-                            store_dirty = True
-                    if available or session.last_tick_at is None:
-                        session.last_tick_at = now
+                    if self._credit_drying(session, spec.zone_id, now):
+                        store_dirty = True
                     rem_units = remaining_effective_units(session.progress_pct) * load_factor_for(
                         session.load_type
                     )
                     s_remaining = estimate_indoor_schedule_hours(rem_units, indoor_sched)
-                    s_ready = (
-                        now + timedelta(hours=s_remaining)
-                        if session.progress_pct < 100.0
-                        else now
-                    )
+                    s_ready = ready_at(now, s_remaining)
                     s_rem_boost: float | None = None
                     s_ready_boost: datetime | None = None
                     if boost_sched is not None and session.progress_pct < 100.0:
                         s_rem_boost_raw = estimate_indoor_schedule_hours(rem_units, boost_sched)
                         s_rem_boost = round(s_rem_boost_raw, 1)
-                        s_ready_boost = now + timedelta(hours=s_rem_boost_raw)
+                        s_ready_boost = ready_at(now, s_rem_boost_raw)
                     s_status = STATUS_DRY if session.progress_pct >= 100.0 else STATUS_DRYING
 
                     if session.progress_pct >= 100.0 and not session.dry_event_sent:
@@ -1283,10 +1330,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 time_remaining = longest_rt.time_remaining_hours
                 time_remaining_boost = longest_rt.time_remaining_boost_hours
                 estimated_ready_boost = longest_rt.estimated_ready_boost
-                ready_candidates = [
-                    s.estimated_ready for s in session_runtimes if s.estimated_ready is not None
-                ]
-                estimated_ready = max(ready_candidates) if ready_candidates else None
+                estimated_ready = _all_ready_at(session_runtimes)
                 started_at = min(s.started_at for s in session_runtimes)
                 load_type = (
                     session_runtimes[0].load_type
@@ -1300,6 +1344,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 )
                 eval_hours = time_remaining
             else:
+                load_type = next_load_type
                 progress_pct = 0.0
                 time_remaining = None
                 time_remaining_boost = None
@@ -1362,6 +1407,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 suggested_area=self._area_name_for(sub.data.get(CONF_AREA_ID)),
                 status=status,
                 load_type=load_type,
+                next_load_type=next_load_type,
                 session_active=bool(session_runtimes),
                 active_loads_count=len(session_runtimes),
                 sessions=session_runtimes,
@@ -1511,7 +1557,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             self._schedule_startup_retry()
 
         all_session_runtimes.sort(key=lambda s: s.started_at)
-        best_zone = self._select_best_zone(all_zones)
+        best_zone = select_best_zone(all_zones.values())
         return AirDryData(
             zones=all_zones,
             best_zone_id=best_zone.spec.zone_id if best_zone else None,
@@ -1520,14 +1566,6 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             sessions=all_session_runtimes,
             outdoor_conditions=base_outdoor,
         )
-
-    def _select_best_zone(self, zones: dict[str, ZoneRuntimeData]) -> ZoneRuntimeData | None:
-        candidates = [z for z in zones.values() if z.available]
-        if not candidates:
-            return None
-        safe_candidates = [z for z in candidates if not z.advice.rain_risk]
-        pool = safe_candidates if safe_candidates else candidates
-        return min(pool, key=lambda z: z.estimate_normal_hours)
 
     def resolve_zone_id(self, zone_ref: str) -> str:
         """Resolve a zone subentry_id or case-insensitive zone name."""
@@ -1568,8 +1606,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             raise ServiceValidationError(f"Invalid load_type: {chosen_load}")
 
         existing = list(self.store.sessions.get(resolved_id, []))
+        replaced: list[SessionState] = []
         if replace_existing:
-            existing = []
+            existing, replaced = [], existing
         elif len(existing) >= MAX_SESSIONS_PER_ZONE:
             raise ServiceValidationError(
                 f"Maximum concurrent loads ({MAX_SESSIONS_PER_ZONE}) reached for zone {zone_id}"
@@ -1586,6 +1625,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             delivered_units=max(0.0, TOTAL_EFFECTIVE_UNITS - remaining_effective_units(init_p)),
             last_tick_at=now,
         )
+        for session in replaced:
+            self._credit_drying(session, resolved_id, now)
         existing.append(new_session)
         self.store.load_types[resolved_id] = chosen_load
         self.store.sessions[resolved_id] = existing
@@ -1593,6 +1634,16 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         self._save_now_marker()
         await self.async_refresh()
 
+        for session in replaced:
+            self._announce_finished(
+                session,
+                resolved_id,
+                now,
+                FEEDBACK_NONE,
+                {"applied": False, "reason": "replaced"},
+                len(existing),
+                replaced=True,
+            )
         zone = self.data.zones[resolved_id]
         sess_rt = next(
             (s.as_dict() for s in zone.sessions if s.session_id == new_session.session_id),
@@ -1660,13 +1711,14 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             self.store.sessions.pop(src_id, None)
             self.store.manual_boosts.pop(src_id, None)
 
+        now = dt_util.utcnow()
+        self._credit_drying(session, src_id, now)
         session.rain_alert_sent = False
         session.rain_clear_since = None
         session.units_before_move = session.delivered_units
-        session.last_tick_at = dt_util.utcnow()
+        session.last_tick_at = now
         dst_list.append(session)
         self.store.sessions[dst_id] = dst_list
-        self.store.load_types[dst_id] = session.load_type
         await self.store.async_save()
         self._save_now_marker()
         await self.async_refresh()
@@ -1717,12 +1769,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             self.store.manual_boosts.pop(resolved_id, None)
 
         now = dt_util.utcnow()
-        duration_hours = round(
-            max(0.0, (now - session.started_at).total_seconds() / 3600.0),
-            2,
-        )
-        sub = self.entry.subentries.get(resolved_id)
-        zone_name = sub.title if sub else resolved_id
+        self._credit_drying(session, resolved_id, now)
+        duration_hours = _elapsed_hours(session, now)
 
         calibration_summary: dict[str, Any] = {
             "applied": False,
@@ -1755,19 +1803,36 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         self._save_now_marker()
         await self.async_refresh()
 
+        return self._announce_finished(
+            session, resolved_id, now, feedback, calibration_summary, len(remaining)
+        )
+
+    def _announce_finished(
+        self,
+        session: SessionState,
+        zone_id: str,
+        now: datetime,
+        feedback: str,
+        calibration: dict[str, Any],
+        remaining_in_zone: int,
+        replaced: bool = False,
+    ) -> dict[str, Any]:
+        """Fire the finished event for a closed load and return its summary."""
+        sub = self.entry.subentries.get(zone_id)
         summary = {
             "entry_id": self.entry.entry_id,
             "session_id": session.session_id,
             "label": session.label,
-            "zone_id": resolved_id,
-            "zone_name": zone_name,
+            "zone_id": zone_id,
+            "zone_name": sub.title if sub else zone_id,
             "load_type": session.load_type,
-            "elapsed_hours": duration_hours,
+            "elapsed_hours": _elapsed_hours(session, now),
             "final_progress_pct": round(session.progress_pct, 1),
             "delivered_units": round(session.delivered_units, 1),
             "feedback": feedback,
-            "calibration": calibration_summary,
-            "remaining_in_zone": len(remaining),
+            "calibration": calibration,
+            "remaining_in_zone": remaining_in_zone,
+            "replaced": replaced,
         }
         self.hass.bus.async_fire(EVENT_SESSION_FINISHED, summary)
         return summary
@@ -1782,14 +1847,11 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         return self.build_evaluation_payload(resolved_id)
 
     async def async_set_load_type(self, zone_id: str, load_type: str) -> None:
-        """Update selected load type for a zone (and its active session if exactly one)."""
+        """Select the load type for the next load in a zone."""
         if load_type not in LOAD_TYPES:
             raise ServiceValidationError(f"Invalid load_type: {load_type}")
         resolved_id = self.resolve_zone_id(zone_id)
         self.store.load_types[resolved_id] = load_type
-        zone_sessions = self.store.sessions.get(resolved_id, [])
-        if len(zone_sessions) == 1:
-            zone_sessions[0].load_type = load_type
         await self.store.async_save()
         self._save_now_marker()
         await self.async_refresh()
@@ -1894,6 +1956,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
     def _serialize_zone(self, zone: ZoneRuntimeData) -> dict[str, Any]:
         payload = {
+            "entry_id": self.entry.entry_id,
             "zone_id": zone.spec.zone_id,
             "name": zone.spec.name,
             "zone_type": zone.spec.zone_type,
@@ -1959,6 +2022,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             "best_zone_id": self.data.best_zone_id,
             "best_zone_name": self.data.best_zone_name,
             "active_sessions_count": self.data.active_sessions_count,
-            "sessions": [s.as_dict() for s in self.data.sessions],
+            "sessions": [
+                {"entry_id": self.entry.entry_id, **s.as_dict()} for s in self.data.sessions
+            ],
             "zones": [self._serialize_zone(z) for z in self.data.zones.values()],
         }

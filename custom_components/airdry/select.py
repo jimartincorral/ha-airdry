@@ -30,7 +30,7 @@ async def async_setup_entry(
 
 
 class AirDryLoadTypeSelect(AirDryZoneEntity, SelectEntity):
-    """Select the laundry load type for a drying zone."""
+    """Select the laundry load type for the next load in a drying zone."""
 
     _attr_translation_key = "load_type"
     _attr_options = list(LOAD_TYPES)
@@ -42,8 +42,8 @@ class AirDryLoadTypeSelect(AirDryZoneEntity, SelectEntity):
     @property
     def current_option(self) -> str:
         zone = self.zone_data
-        return zone.load_type if zone else LOAD_NORMAL
+        return zone.next_load_type if zone else LOAD_NORMAL
 
     async def async_select_option(self, option: str) -> None:
-        """Persist and apply the chosen load type."""
+        """Persist the chosen load type."""
         await self.coordinator.async_set_load_type(self._zone_id, option)

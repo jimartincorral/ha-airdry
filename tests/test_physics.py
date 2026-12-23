@@ -58,9 +58,9 @@ class TestTwoPhaseCurve(unittest.TestCase):
     def test_advancing_one_hour_reduces_remaining_hours_by_one(self) -> None:
         cond = physics.IndoorConditions(temp_c=20.0, rh_pct=55.0, outdoor_ah_gm3=6.0)
         rate = physics.compute_indoor_rate(cond)
-        h_start = physics.estimate_indoor_hours(physics.TOTAL_EFFECTIVE_UNITS, rate)
+        h_start = physics.hours_at_rate(physics.TOTAL_EFFECTIVE_UNITS, rate)
         p_after = physics.advance_progress(0.0, rate, const.LOAD_NORMAL, 60.0)
-        h_after = physics.estimate_indoor_hours(physics.remaining_effective_units(p_after), rate)
+        h_after = physics.hours_at_rate(physics.remaining_effective_units(p_after), rate)
         self.assertAlmostEqual(h_start - h_after, 1.0, places=6)
 
     def test_last_phase_advances_fewer_pct_points_than_first(self) -> None:
@@ -512,7 +512,7 @@ class TestOutdoorSimulation(unittest.TestCase):
             physics.IndoorConditions(temp_c=19.0, rh_pct=58.0, outdoor_ah_gm3=6.0), 1.0
         )
         rem_units = physics.remaining_effective_units(0.0) * physics.load_factor_for(const.LOAD_NORMAL)
-        stay_hours = physics.estimate_indoor_hours(rem_units, in_rate)
+        stay_hours = physics.hours_at_rate(rem_units, in_rate)
 
         alt_dry = physics.compute_move_alternative_outdoor(
             dst_spec=out_spec,
@@ -575,7 +575,7 @@ class TestOutdoorSimulation(unittest.TestCase):
             weekly_blocks=blocks,
         )
         flat_rate = physics.compute_indoor_rate(cond_on, 1.0)
-        flat_hours = physics.estimate_indoor_hours(
+        flat_hours = physics.hours_at_rate(
             physics.TOTAL_EFFECTIVE_UNITS * 1.55, flat_rate
         )
         sched_hours = physics.estimate_indoor_schedule_hours(
@@ -600,7 +600,7 @@ class TestOutdoorSimulation(unittest.TestCase):
             local_tz=UTC,
             weekly_blocks=blocks,
         )
-        flat_off_hours = physics.estimate_indoor_hours(
+        flat_off_hours = physics.hours_at_rate(
             physics.TOTAL_EFFECTIVE_UNITS * 1.55, physics.compute_indoor_rate(cond_off, 1.0)
         )
         sched_morn_hours = physics.estimate_indoor_schedule_hours(
@@ -625,7 +625,7 @@ class TestOutdoorSimulation(unittest.TestCase):
         )
         self.assertAlmostEqual(
             physics.estimate_indoor_schedule_hours(physics.TOTAL_EFFECTIVE_UNITS, sched_no_heater),
-            physics.estimate_indoor_hours(
+            physics.hours_at_rate(
                 physics.TOTAL_EFFECTIVE_UNITS, physics.compute_indoor_rate(cond_no_heater, 1.0)
             ),
             places=2,

@@ -108,6 +108,9 @@
           }
         }
       },
+      "error": {
+        "name_in_use": "Another zone already has this name."
+      },
       "abort": {
         "reconfigure_successful": "Drying zone updated."
       }

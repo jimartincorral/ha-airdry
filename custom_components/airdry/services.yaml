@@ -39,7 +39,7 @@ start_drying:
         text:
     replace_existing:
       name: Replace existing loads
-      description: When true, clears existing active loads in that zone before starting the new one.
+      description: When true, closes existing active loads in that zone before starting the new one.
       required: false
       default: false
       selector:
@@ -124,7 +124,7 @@ evaluate:
   fields:
     zone:
       name: Zone
-      description: Optional drying zone name or subentry ID. Leave empty to evaluate all zones.
+      description: Optional drying zone name or subentry ID. Leave empty to evaluate all zones of all hubs.
       required: false
       selector:
         text:

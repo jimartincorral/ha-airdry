@@ -21,6 +21,7 @@ from .const import (
     MAX_AUTO_CALIBRATION_FACTOR,
     MAX_CALIBRATION_FACTOR,
     MAX_CALIBRATION_SHARE_ELSEWHERE,
+    MAX_ESTIMATE_HOURS,
     MAX_INDOOR_HOURS,
     MAX_SIMULATION_HOURS,
     MIN_AUTO_CALIBRATION_FACTOR,
@@ -430,7 +431,10 @@ def simulate_outdoor_drying(
     rain_prob_threshold: int = DEFAULT_RAIN_PROB_THRESHOLD,
     now_dt: datetime | None = None,
 ) -> OutdoorSimulationResult:
-    """Simulate hour-by-hour outdoor drying for up to 48 hours."""
+    """Simulate hour-by-hour outdoor drying for 48 hours.
+
+    If the load needs longer, the rest is estimated at the average rate of those hours.
+    """
     ref_now = now_dt or (forecast[0].dt if forecast else datetime.now().astimezone())
     current_rate = compute_outdoor_rate(
         temp_c=current.temp_c,
@@ -577,7 +581,11 @@ def simulate_outdoor_drying(
             elapsed_hours += step_h
 
     return OutdoorSimulationResult(
-        hours=min(float(MAX_SIMULATION_HOURS), elapsed_hours),
+        hours=(
+            elapsed_hours
+            if completed
+            else hours_at_rate(remaining_units_normal, (remaining_units_normal - rem) / elapsed_hours)
+        ),
         completed=completed,
         exceeds_48h=not completed,
         first_rain_in_hours=first_rain_in_hours,
@@ -588,13 +596,18 @@ def simulate_outdoor_drying(
     )
 
 
-def estimate_indoor_hours(remaining_units_normal: float, rate_normal_pct_h: float) -> float:
-    """Estimate remaining hours for an indoor room given remaining effective units."""
+def hours_at_rate(remaining_units_normal: float, rate_normal_pct_h: float) -> float:
+    """Return the hours to deliver the remaining effective units at a constant rate."""
     if remaining_units_normal <= 0.0:
         return 0.0
     if rate_normal_pct_h <= 0.0:
-        return MAX_INDOOR_HOURS
-    return min(MAX_INDOOR_HOURS, remaining_units_normal / rate_normal_pct_h)
+        return MAX_ESTIMATE_HOURS
+    return min(MAX_ESTIMATE_HOURS, remaining_units_normal / rate_normal_pct_h)
+
+
+def ready_at(now_dt: datetime, hours: float) -> datetime | None:
+    """Return when a load will be dry, or None if it practically doesn't dry."""
+    return now_dt + timedelta(hours=hours) if hours < MAX_ESTIMATE_HOURS else None
 
 
 def load_factor_for(load_type: str) -> float:
@@ -897,6 +910,13 @@ def build_outdoor_schedule(
     return slots
 
 
+def _indoor_grid(now_dt: datetime) -> list[tuple[datetime, float]]:
+    """Return the half-hour slots that all indoor schedules share, so they can be compared."""
+    return [
+        (now_dt + timedelta(hours=i * 0.5), 0.5) for i in range(int(MAX_INDOOR_HOURS * 2))
+    ]
+
+
 def build_indoor_schedule(
     rate_pct_h: float,
     now_dt: datetime,
@@ -905,10 +925,7 @@ def build_indoor_schedule(
     """Build constant-rate schedule slots for an indoor zone."""
     if template_schedule:
         return [(dt, step_h, rate_pct_h, False) for dt, step_h, _, _ in template_schedule]
-    return [
-        (now_dt + timedelta(hours=i), 1.0, rate_pct_h, False)
-        for i in range(MAX_SIMULATION_HOURS)
-    ]
+    return [(dt, step_h, rate_pct_h, False) for dt, step_h in _indoor_grid(now_dt)]
 
 
 def is_schedule_on_at(
@@ -947,10 +964,7 @@ def build_indoor_schedule_from_conditions(
     if template_schedule is not None:
         grid = [(dt, step_h) for dt, step_h, _, _ in template_schedule]
     else:
-        grid = [
-            (now_dt + timedelta(hours=i * 0.5), 0.5)
-            for i in range(int(MAX_INDOOR_HOURS * 2))
-        ]
+        grid = _indoor_grid(now_dt)
 
     psy_now = compute_psychrometrics(cond.temp_c, cond.rh_pct)
     ea_now = psy_now.actual_vapor_pressure_kpa
@@ -990,8 +1004,8 @@ def estimate_indoor_schedule_hours(
     """Estimate remaining indoor drying hours over a time-varying indoor schedule."""
     if rem_units <= 0.0:
         return 0.0
-    hours, _, _ = _simulate_schedule(rem_units, schedule, 0, outdoor_open_air=False)
-    return min(MAX_INDOOR_HOURS, hours)
+    hours, _ = _simulate_schedule(rem_units, schedule, 0, outdoor_open_air=False)
+    return hours
 
 
 def _simulate_schedule(
@@ -999,34 +1013,27 @@ def _simulate_schedule(
     schedule: list[ScheduleSlot],
     start_idx: int,
     outdoor_open_air: bool,
-) -> tuple[float, bool, bool]:
-    cap = float(MAX_SIMULATION_HOURS if outdoor_open_air else MAX_INDOOR_HOURS)
+) -> tuple[float, bool]:
+    """Return the hours to dry from a slot on, and whether rain comes first.
+
+    If the schedule ends first, the rest is estimated at its average rate.
+    """
     if rem_units <= 0.0:
-        return 0.0, True, False
+        return 0.0, False
     rem = rem_units
     hours = 0.0
     hit_rain = False
     for _, step_h, rate_h, is_rain in schedule[start_idx:]:
         if outdoor_open_air and is_rain:
             hit_rain = True
-        if rate_h <= 0.0:
-            hours += step_h
-        elif rem <= rate_h * step_h:
-            hours += rem / rate_h
-            return min(hours, cap), True, hit_rain
-        else:
-            rem -= rate_h * step_h
-            hours += step_h
-        if hours >= cap:
-            return cap, False, hit_rain
-    if rem > 0.0 and schedule:
-        last_rate = schedule[-1][2]
-        if last_rate > 0.0:
-            extra = rem / last_rate
-            if hours + extra <= cap:
-                return hours + extra, True, hit_rain
-            return cap, False, hit_rain
-    return min(hours, cap), False, hit_rain
+        if rate_h > 0.0 and rem <= rate_h * step_h:
+            return hours + rem / rate_h, hit_rain
+        rem -= max(0.0, rate_h) * step_h
+        hours += step_h
+    total_hours = sum(step_h for _, step_h, _, _ in schedule)
+    delivered = sum(max(0.0, rate_h) * step_h for _, step_h, rate_h, _ in schedule)
+    average_rate = delivered / total_hours if total_hours > 0.0 else 0.0
+    return min(MAX_ESTIMATE_HOURS, hours + hours_at_rate(rem, average_rate)), hit_rain
 
 
 def _optimize_move_timing(
@@ -1055,7 +1062,7 @@ def _optimize_move_timing(
     for k in range(max_k):
         if rem_src <= 0.0 or elapsed_src >= stay_hours:
             break
-        hrs_dst, _, dst_rain = _simulate_schedule(rem_src, dst_schedule, k, dst_open_air)
+        hrs_dst, dst_rain = _simulate_schedule(rem_src, dst_schedule, k, dst_open_air)
         total_k = elapsed_src + hrs_dst
         if not (dst_open_air and dst_rain):
             if k == 0:
@@ -1085,7 +1092,7 @@ def _optimize_move_timing(
     if best_k is None or best_total is None or best_elapsed is None:
         return "not_needed", None, None, None, None, 0.0
 
-    _, _, src_rains = _simulate_schedule(rem_units, src_schedule, 0, src_open_air)
+    _, src_rains = _simulate_schedule(rem_units, src_schedule, 0, src_open_air)
     saving = round(stay_hours - best_total, 1)
     if saving < 0.3 and not src_rains:
         return "not_needed", None, None, None, None, 0.0
@@ -1131,7 +1138,7 @@ def compute_move_alternative_indoor(
     if dst_schedule is not None:
         alt_hours_raw = estimate_indoor_schedule_hours(rem_units, dst_schedule)
     else:
-        alt_hours_raw = estimate_indoor_hours(rem_units, dst_rate_pct_h)
+        alt_hours_raw = hours_at_rate(rem_units, dst_rate_pct_h)
     alt_hours = round(alt_hours_raw, 1)
     delta = round(alt_hours - current_remaining_hours, 1)
     faster = delta <= -0.3
@@ -1141,7 +1148,7 @@ def compute_move_alternative_indoor(
     if dst_boost_schedule is not None and progress_pct < 100.0:
         boost_raw = estimate_indoor_schedule_hours(rem_units, dst_boost_schedule)
         boost_hours = round(boost_raw, 1)
-        boost_ready = now_dt + timedelta(hours=boost_raw)
+        boost_ready = ready_at(now_dt, boost_raw)
 
     if src_schedule is not None:
         eff_dst_sched = (
@@ -1178,7 +1185,7 @@ def compute_move_alternative_indoor(
         zone_name=dst_spec.name,
         zone_type=dst_spec.zone_type,
         time_remaining_hours=alt_hours,
-        estimated_ready=now_dt + timedelta(hours=alt_hours_raw),
+        estimated_ready=ready_at(now_dt, alt_hours_raw),
         delta_hours=delta,
         faster=faster,
         rain_risk=False,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -32,7 +34,8 @@ from .const import (
     SERVICE_RESET_CALIBRATION,
     SERVICE_START_DRYING,
 )
-from .coordinator import AirDryCoordinator
+from .coordinator import AirDryCoordinator, select_best_zone
+from .storage import AirDryStore
 
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
@@ -140,6 +143,22 @@ def _resolve_coordinator(
     return coordinators[0]
 
 
+def _merge_evaluations(coordinators: list[AirDryCoordinator]) -> dict[str, Any]:
+    """Evaluate all hubs as one; each zone and session names its own hub."""
+    payloads = [coord.build_evaluation_payload() for coord in coordinators]
+    best = select_best_zone(
+        zone for coord in coordinators for zone in coord.data.zones.values()
+    )
+    return {
+        "entry_id": None,
+        "best_zone_id": best.spec.zone_id if best else None,
+        "best_zone_name": best.spec.name if best else None,
+        "active_sessions_count": sum(p["active_sessions_count"] for p in payloads),
+        "sessions": [session for p in payloads for session in p["sessions"]],
+        "zones": [zone for p in payloads for zone in p["zones"]],
+    }
+
+
 async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
     """Register AirDry domain services."""
 
@@ -187,10 +206,15 @@ async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
 
     async def _handle_evaluate(call: ServiceCall) -> ServiceResponse:
         zone_ref = call.data.get(ATTR_ZONE)
-        coord = _resolve_coordinator(hass, call.data.get(ATTR_ENTRY_ID), zone_ref=zone_ref)
-        coord._force_forecast_refresh = True  # noqa: SLF001
-        await coord.async_refresh()
-        return coord.build_evaluation_payload(zone_ref)
+        entry_id = call.data.get(ATTR_ENTRY_ID)
+        coord = _resolve_coordinator(hass, entry_id, zone_ref=zone_ref)
+        coords = [coord] if zone_ref or entry_id else _get_coordinators(hass)
+        for coord in coords:
+            coord._force_forecast_refresh = True  # noqa: SLF001
+            await coord.async_refresh()
+        if len(coords) == 1:
+            return coords[0].build_evaluation_payload(zone_ref)
+        return _merge_evaluations(coords)
 
     async def _handle_apply_action(call: ServiceCall) -> ServiceResponse:
         zone_ref = call.data[ATTR_ZONE]
@@ -260,6 +284,8 @@ async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: AirDryConfigEntry) -> bool:
     """Set up an AirDry hub and its drying zone subentries."""
     coordinator = AirDryCoordinator(hass, entry)
+    # Also runs if setup fails from here on
+    entry.async_on_unload(coordinator.async_shutdown_listeners)
     await coordinator.async_initialize()
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
@@ -276,5 +302,9 @@ async def _async_update_listener(hass: HomeAssistant, entry: AirDryConfigEntry) 
 
 async def async_unload_entry(hass: HomeAssistant, entry: AirDryConfigEntry) -> bool:
     """Unload an AirDry config entry."""
-    entry.runtime_data.async_shutdown_listeners()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: AirDryConfigEntry) -> None:
+    """Delete the loads and calibration stored for a deleted hub."""
+    await AirDryStore(hass, entry.entry_id).async_remove()
