@@ -109,6 +109,7 @@ from .physics import (
     OutdoorConditions,
     OutdoorSimulationResult,
     Psychrometrics,
+    ScheduleSlot,
     SessionState,
     WeeklyScheduleBlocks,
     ZoneSpec,
@@ -223,13 +224,14 @@ class SessionRuntimeData:
         return payload
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, kw_only=True)
 class ZoneRuntimeData:
     """Computed live snapshot for a single drying zone."""
 
     spec: ZoneSpec
     subentry: ConfigSubentry
     suggested_area: str | None
+    available: bool
     status: str
     load_type: str
     next_load_type: str
@@ -240,26 +242,27 @@ class ZoneRuntimeData:
     progress_pct: float
     estimate_normal_hours: float
     time_remaining_hours: float | None
+    time_remaining_boost_hours: float | None
     estimated_ready: datetime | None
+    estimated_ready_boost: datetime | None
     psychrometrics: Psychrometrics
     outdoor_ah_gm3: float | None
     delta_ah_gm3: float | None
     advice: AdviceResult
-    rain_expected_at: datetime | None
-    rain_probability: int
-    max_wind_gust_kmh: float | None
-    exceeds_48h: bool
     rate_pct_h: float
-    manual_boost: bool
-    has_manual_boost: bool
     manual_calibration_factor: float
     auto_calibration_factor: float
     auto_calibration_samples: int
     effective_calibration_factor: float
-    available: bool
+    # Outdoor zones
+    rain_expected_at: datetime | None = None
+    rain_probability: int = 0
+    max_wind_gust_kmh: float | None = None
+    exceeds_48h: bool = False
+    # Indoor zones
     estimate_normal_boost_hours: float | None = None
-    time_remaining_boost_hours: float | None = None
-    estimated_ready_boost: datetime | None = None
+    manual_boost: bool = False
+    has_manual_boost: bool = False
 
 
 @dataclass(slots=True)
@@ -272,6 +275,102 @@ class AirDryData:
     active_sessions_count: int
     sessions: list[SessionRuntimeData]
     outdoor_conditions: OutdoorConditions
+
+
+@dataclass(slots=True, kw_only=True)
+class _Update:
+    """What the zones need during one update, and what they change."""
+
+    now: datetime
+    forecast: list[HourlyForecastPoint]
+    outdoor: OutdoorConditions
+    outdoor_available: bool
+    next_sunset: datetime | None
+    heating_on: bool
+    heating_next_event: datetime | None
+    heating_weekly_blocks: WeeklyScheduleBlocks | None
+    rain_threshold: int
+    waiting_for_weather: bool
+    waiting: bool  # For the weather or any sensor to start up
+    progress_changed: bool = False
+    sessions_changed: bool = False
+    events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+
+@dataclass(slots=True, kw_only=True)
+class _OutdoorZone:
+    """An outdoor zone, with what is needed to compare it to others."""
+
+    data: ZoneRuntimeData
+    conditions: OutdoorConditions
+    normal_hours: float
+    rain: bool
+
+
+@dataclass(slots=True, kw_only=True)
+class _IndoorZone:
+    """An indoor zone, with what is needed to compare it to others."""
+
+    data: ZoneRuntimeData
+    conditions: IndoorConditions
+    rate_pct_h: float
+    schedule: list[ScheduleSlot]
+    boost_schedule: list[ScheduleSlot] | None
+
+
+def _manual_calibration(sub: ConfigSubentry) -> float:
+    return float(sub.data.get(CONF_CALIBRATION_FACTOR, DEFAULT_CALIBRATION_FACTOR))
+
+
+def _with_boost(conditions: IndoorConditions, sub: ConfigSubentry) -> IndoorConditions | None:
+    """Return the conditions with the zone's best device on, or None if there's nothing to add."""
+    if (
+        conditions.manual_boost_active
+        or conditions.fan_active
+        or conditions.ac_mode != "off"
+        or conditions.dehumidifier_active
+    ):
+        return None
+    if sub.data.get(CONF_DEHUMIDIFIER_ENTITY):
+        return replace(conditions, dehumidifier_active=True)
+    if sub.data.get(CONF_AC_ENTITY):
+        return replace(conditions, ac_mode="dry" if conditions.temp_c >= 20.0 else "heat")
+    if sub.data.get(CONF_HAS_MANUAL_BOOST) or sub.data.get(CONF_FAN_ENTITIES):
+        return replace(conditions, manual_boost_active=True)
+    return None
+
+
+def _load_data(
+    spec: ZoneSpec,
+    session: SessionState,
+    now: datetime,
+    hours: float,
+    *,
+    available: bool,
+    rain_alert: bool = False,
+    boost_hours: float | None = None,
+) -> SessionRuntimeData:
+    """Return the snapshot of a load that needs the given hours to dry."""
+    if rain_alert:
+        status = STATUS_RAIN_ALERT
+    else:
+        status = STATUS_DRY if session.progress_pct >= 100.0 else STATUS_DRYING
+    return SessionRuntimeData(
+        session_id=session.session_id,
+        zone_id=spec.zone_id,
+        zone_name=spec.name,
+        label=session.label,
+        load_type=session.load_type,
+        status=status,
+        started_at=session.started_at,
+        progress_pct=round(session.progress_pct, 1),
+        delivered_units=round(session.delivered_units, 1),
+        time_remaining_hours=round(hours, 1),
+        estimated_ready=ready_at(now, hours) if session.progress_pct < 100.0 else None,
+        time_remaining_boost_hours=round(boost_hours, 1) if boost_hours is not None else None,
+        estimated_ready_boost=ready_at(now, boost_hours) if boost_hours is not None else None,
+        available=available,
+    )
 
 
 def _elapsed_hours(session: SessionState, now: datetime) -> float:
@@ -770,803 +869,627 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             return await self._async_update_snapshot()
 
     async def _async_update_snapshot(self) -> AirDryData:
+        update = await self._async_start_update()
+        indoor_subs: list[ConfigSubentry] = []
+        outdoor: dict[str, _OutdoorZone] = {}
+        for sub in self._zone_subentries():
+            if sub.data.get(CONF_ZONE_TYPE) in OUTDOOR_ZONE_TYPES:
+                outdoor[sub.subentry_id] = self._update_outdoor_zone(update, sub)
+            else:
+                indoor_subs.append(sub)
+
+        # Indoor advice compares against the outdoor zones, so they come first
+        best_outdoor = min(
+            (zone for zone in outdoor.values() if zone.data.available and not zone.rain),
+            key=lambda zone: zone.normal_hours,
+            default=None,
+        )
+        indoor = {
+            sub.subentry_id: self._update_indoor_zone(update, sub, best_outdoor)
+            for sub in indoor_subs
+        }
+
+        await self._async_save_update(update)
+        for event_name, payload in update.events:
+            self.hass.bus.async_fire(event_name, payload)
+        if update.waiting:
+            self._schedule_startup_retry()
+
+        zones = {zone_id: zone.data for zone_id, zone in (*outdoor.items(), *indoor.items())}
+        sessions = sorted(
+            (load for zone in zones.values() for load in zone.sessions),
+            key=lambda load: load.started_at,
+        )
+        for load in sessions:
+            if load.available and load.progress_pct < 100.0:
+                load.move_alternatives = self._find_move_alternatives(
+                    update, load, outdoor, indoor
+                )
+        best_zone = select_best_zone(zones.values())
+        return AirDryData(
+            zones=zones,
+            best_zone_id=best_zone.spec.zone_id if best_zone else None,
+            best_zone_name=best_zone.spec.name if best_zone else None,
+            active_sessions_count=len(sessions),
+            sessions=sessions,
+            outdoor_conditions=update.outdoor,
+        )
+
+    async def _async_start_update(self) -> _Update:
+        """Gather what all zones need."""
         now = dt_util.utcnow()
         weather_id = self.entry.data.get(CONF_WEATHER_ENTITY)
         fallback_id = self.entry.data.get(CONF_FALLBACK_WEATHER_ENTITY)
-
-        schedule_entity = self.entry.data.get(CONF_HEATING_SCHEDULE_ENTITY)
+        schedule_id = self.entry.data.get(CONF_HEATING_SCHEDULE_ENTITY)
         try:
             forecast = await self._async_fetch_hourly_forecast(weather_id, now)
             if not forecast and fallback_id:
                 forecast = await self._async_fetch_hourly_forecast(fallback_id, now)
-            heating_weekly_blocks = await self._async_fetch_heating_schedule(schedule_entity, now)
+            weekly_blocks = await self._async_fetch_heating_schedule(schedule_id, now)
         finally:
             self._force_forecast_refresh = False
 
-        rain_threshold = int(self._option(CONF_RAIN_PROB_THRESHOLD, DEFAULT_RAIN_PROB_THRESHOLD))
-        gust_threshold = float(self._option(CONF_WIND_GUST_THRESHOLD, DEFAULT_WIND_GUST_THRESHOLD))
-        mold_threshold = float(self._option(CONF_MOLD_RH_THRESHOLD, DEFAULT_MOLD_RH_THRESHOLD))
-        default_load = str(self._option(CONF_DEFAULT_LOAD_TYPE, LOAD_NORMAL))
+        heating_on = True
+        heating_next_event: datetime | None = None
+        if schedule_id:
+            schedule = self.hass.states.get(schedule_id)
+            heating_on = schedule is not None and schedule.state == STATE_ON
+            next_event = schedule.attributes.get("next_event") if schedule else None
+            parsed = dt_util.parse_datetime(str(next_event)) if next_event else None
+            heating_next_event = dt_util.as_utc(parsed) if parsed else None
 
         waiting_for_weather = bool(
             weather_id
             and not forecast
             and (now - self._started_at).total_seconds() < STARTUP_SENSOR_GRACE_SECONDS
         )
-        any_waiting_startup = waiting_for_weather
+        outdoor, outdoor_available, _ = self._build_outdoor_conditions(forecast, now)
+        return _Update(
+            now=now,
+            forecast=forecast,
+            outdoor=outdoor,
+            outdoor_available=outdoor_available,
+            next_sunset=self._next_sunset(),
+            heating_on=heating_on,
+            heating_next_event=heating_next_event,
+            heating_weekly_blocks=weekly_blocks,
+            rain_threshold=int(self._option(CONF_RAIN_PROB_THRESHOLD, DEFAULT_RAIN_PROB_THRESHOLD)),
+            waiting_for_weather=waiting_for_weather,
+            waiting=waiting_for_weather,
+        )
 
-        base_outdoor, base_available, _ = self._build_outdoor_conditions(forecast, now)
-        base_outdoor_psy = compute_psychrometrics(base_outdoor.temp_c, base_outdoor.rh_pct)
-        next_sunset = self._next_sunset()
-        local_tz = dt_util.get_default_time_zone()
+    async def _async_save_update(self, update: _Update) -> None:
+        """Save what changed. Progress alone is saved less often."""
+        save_progress = update.progress_changed and (
+            self._last_passive_save is None
+            or update.now - self._last_passive_save
+            >= timedelta(minutes=PASSIVE_SAVE_INTERVAL_MINUTES)
+        )
+        if update.sessions_changed or save_progress:
+            await self.store.async_save()
+            self._last_passive_save = update.now
 
-        heating_schedule_on = True
-        heating_next_event: datetime | None = None
-        if schedule_entity:
-            sched_state = self.hass.states.get(schedule_entity)
-            heating_schedule_on = sched_state is not None and sched_state.state == STATE_ON
-            raw_next = sched_state.attributes.get("next_event") if sched_state else None
-            if raw_next:
-                parsed_next = dt_util.parse_datetime(str(raw_next))
-                heating_next_event = dt_util.as_utc(parsed_next) if parsed_next else None
+    def _update_outdoor_zone(self, update: _Update, sub: ConfigSubentry) -> _OutdoorZone:
+        """Advance the loads in an outdoor zone and evaluate it."""
+        spec = self._zone_spec(sub)
+        conditions, available, waiting = self._build_outdoor_conditions(
+            update.forecast,
+            update.now,
+            temp_override=sub.data.get(CONF_TEMP_SENSOR),
+            hum_override=sub.data.get(CONF_HUMIDITY_SENSOR),
+        )
+        if waiting or update.waiting_for_weather:
+            available = False
+            update.waiting = True
+        open_air = spec.zone_type == ZONE_TYPE_OUTDOOR
+        psychrometrics = compute_psychrometrics(conditions.temp_c, conditions.rh_pct)
+        normal = self._simulate_outdoor(update, spec, conditions, TOTAL_EFFECTIVE_UNITS)
+        self._set_zone_rate(
+            spec.zone_id,
+            available,
+            normal.current_rate_pct_h,
+            conditions.is_raining and open_air,
+        )
 
-        subentries = self._zone_subentries()
-        store_dirty = False
-        important_dirty = False
-        events_to_fire: list[tuple[str, dict[str, Any]]] = []
-        all_session_runtimes: list[SessionRuntimeData] = []
-
-        # First pass: evaluate all outdoor zones so indoor advice can compare against them
-        outdoor_normal_hours: dict[str, tuple[str, float, bool]] = {}
-        outdoor_sim_inputs: dict[str, tuple[ZoneSpec, OutdoorConditions]] = {}
-        outdoor_results: dict[str, ZoneRuntimeData] = {}
-
-        for sub in subentries:
-            zone_type = str(sub.data.get(CONF_ZONE_TYPE, ZONE_TYPE_INDOOR))
-            if zone_type not in OUTDOOR_ZONE_TYPES:
-                continue
-
-            manual_cal = float(
-                sub.data.get(CONF_CALIBRATION_FACTOR, DEFAULT_CALIBRATION_FACTOR)
+        loads: list[SessionRuntimeData] = []
+        results: list[tuple[OutdoorSimulationResult, AdviceResult]] = []
+        for session in self.store.sessions.get(spec.zone_id, []):
+            simulation = self._simulate_outdoor(
+                update, spec, conditions, self._advance_load(update, spec, session)
             )
-            auto_cal, auto_samples = self._auto_calibration_info(sub.subentry_id)
-            eff_cal = clamp(manual_cal * auto_cal, MIN_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR)
-
-            spec = ZoneSpec(
-                zone_id=sub.subentry_id,
-                name=sub.title,
-                zone_type=zone_type,
-                wind_exposure=str(sub.data.get(CONF_WIND_EXPOSURE, WIND_EXPOSED)),
-                sun_exposure=str(sub.data.get(CONF_SUN_EXPOSURE, SUN_FULL)),
-                calibration_factor=eff_cal,
-            )
-            zone_out, zone_available, waiting_sensor = self._build_outdoor_conditions(
-                forecast,
-                now,
-                temp_override=sub.data.get(CONF_TEMP_SENSOR),
-                hum_override=sub.data.get(CONF_HUMIDITY_SENSOR),
-            )
-            if waiting_sensor or waiting_for_weather:
-                zone_available = False
-                any_waiting_startup = True
-            outdoor_sim_inputs[spec.zone_id] = (spec, zone_out)
-            psy = compute_psychrometrics(zone_out.temp_c, zone_out.rh_pct)
-
-            next_load_type = self.store.load_types.get(spec.zone_id, default_load)
-            if next_load_type not in LOAD_TYPES:
-                next_load_type = LOAD_NORMAL
-
-            sim_normal = simulate_outdoor_drying(
-                remaining_units_normal=TOTAL_EFFECTIVE_UNITS,
-                current=zone_out,
-                forecast=forecast,
-                zone=spec,
-                rain_prob_threshold=rain_threshold,
-                now_dt=now,
-            )
-
-            self._set_zone_rate(
-                spec.zone_id,
-                zone_available,
-                sim_normal.current_rate_pct_h,
-                zone_out.is_raining and zone_type == ZONE_TYPE_OUTDOOR,
-            )
-            zone_sessions = self.store.sessions.get(spec.zone_id, [])
-            session_runtimes: list[SessionRuntimeData] = []
-            sim_for_attrs = sim_normal
-
-            if zone_sessions:
-                # Rain risk for any load outranks the load that takes longest
-                zone_sim: tuple[OutdoorSimulationResult, AdviceResult] | None = None
-                for session in zone_sessions:
-                    if not session.session_id:
-                        session.session_id = uuid4().hex[:8]
-                        important_dirty = True
-                    if self._credit_drying(session, spec.zone_id, now):
-                        store_dirty = True
-                    rem_units = remaining_effective_units(session.progress_pct) * load_factor_for(
-                        session.load_type
-                    )
-                    sim_sess = simulate_outdoor_drying(
-                        remaining_units_normal=rem_units,
-                        current=zone_out,
-                        forecast=forecast,
-                        zone=spec,
-                        rain_prob_threshold=rain_threshold,
-                        now_dt=now,
-                    )
-                    s_ready = ready_at(now, sim_sess.hours)
-                    s_after_sunset = next_sunset is not None and (
-                        s_ready is None or s_ready > next_sunset
-                    )
-                    s_advice = evaluate_outdoor_advice(
-                        zone_out,
-                        psy,
-                        sim_sess,
-                        zone_type=zone_type,
-                        wind_gust_threshold_kmh=gust_threshold,
-                        finishes_after_sunset=s_after_sunset,
-                    )
-                    if s_advice.rain_risk and zone_type == ZONE_TYPE_OUTDOOR:
-                        s_status = STATUS_RAIN_ALERT
-                    elif session.progress_pct >= 100.0:
-                        s_status = STATUS_DRY
-                    else:
-                        s_status = STATUS_DRYING
-
-                    if zone_available and session.progress_pct >= 100.0 and not session.dry_event_sent:
-                        session.dry_event_sent = True
-                        important_dirty = True
-                        events_to_fire.append(
-                            (
-                                EVENT_ESTIMATED_DRY,
-                                {
-                                    "entry_id": self.entry.entry_id,
-                                    "session_id": session.session_id,
-                                    "label": session.label,
-                                    "zone_id": spec.zone_id,
-                                    "zone_name": spec.name,
-                                    "load_type": session.load_type,
-                                },
-                            )
-                        )
-
-                    rain_imminent = zone_out.is_raining or (
-                        sim_sess.first_rain_in_hours is not None
-                        and sim_sess.first_rain_in_hours <= 2
-                    )
-                    if s_advice.rain_risk and rain_imminent:
-                        session.rain_clear_since = None
-                    elif zone_available and session.rain_alert_sent:
-                        # Alert again for later rain, but not for every shower or
-                        # forecast change in the same wet spell
-                        if session.rain_clear_since is None:
-                            session.rain_clear_since = now
-                        elif now - session.rain_clear_since >= timedelta(
-                            minutes=RAIN_ALERT_REARM_MINUTES
-                        ):
-                            session.rain_clear_since = None
-                            session.rain_alert_sent = False
-                            important_dirty = True
-                    if (
-                        zone_available
-                        and s_advice.rain_risk
-                        and rain_imminent
-                        and not session.rain_alert_sent
-                    ):
-                        session.rain_alert_sent = True
-                        important_dirty = True
-                        events_to_fire.append(
-                            (
-                                EVENT_RAIN_ALERT,
-                                {
-                                    "entry_id": self.entry.entry_id,
-                                    "session_id": session.session_id,
-                                    "label": session.label,
-                                    "zone_id": spec.zone_id,
-                                    "zone_name": spec.name,
-                                    "raining_now": zone_out.is_raining,
-                                    "rain_expected_at": (
-                                        sim_sess.first_rain_at.isoformat()
-                                        if sim_sess.first_rain_at
-                                        else None
-                                    ),
-                                    "rain_probability": sim_sess.first_rain_prob,
-                                },
-                            )
-                        )
-
-                    if zone_available and session.last_primary_advice != s_advice.primary_code:
-                        prev = session.last_primary_advice
-                        session.last_primary_advice = s_advice.primary_code
-                        important_dirty = True
-                        if prev is not None:
-                            events_to_fire.append(
-                                (
-                                    EVENT_ADVICE_CHANGED,
-                                    {
-                                        "entry_id": self.entry.entry_id,
-                                        "session_id": session.session_id,
-                                        "label": session.label,
-                                        "zone_id": spec.zone_id,
-                                        "zone_name": spec.name,
-                                        "previous_advice": prev,
-                                        "primary_advice": s_advice.primary_code,
-                                    },
-                                )
-                            )
-
-                    rt = SessionRuntimeData(
-                        session_id=session.session_id,
-                        zone_id=spec.zone_id,
-                        zone_name=spec.name,
-                        label=session.label,
-                        load_type=session.load_type,
-                        status=s_status,
-                        started_at=session.started_at,
-                        progress_pct=round(session.progress_pct, 1),
-                        delivered_units=round(session.delivered_units, 1),
-                        time_remaining_hours=round(sim_sess.hours, 1),
-                        estimated_ready=s_ready if session.progress_pct < 100.0 else None,
-                        available=zone_available,
-                    )
-                    session_runtimes.append(rt)
-                    if zone_sim is None or (s_advice.rain_risk, sim_sess.hours) > (
-                        zone_sim[1].rain_risk,
-                        zone_sim[0].hours,
-                    ):
-                        zone_sim = (sim_sess, s_advice)
-
-                assert zone_sim is not None
-                sim_for_attrs, advice = zone_sim
-                all_session_runtimes.extend(session_runtimes)
-                progress_pct = min(s.progress_pct for s in session_runtimes)
-                time_remaining = max(s.time_remaining_hours for s in session_runtimes)
-                estimated_ready = _all_ready_at(session_runtimes)
-                started_at = min(s.started_at for s in session_runtimes)
-                load_type = (
-                    session_runtimes[0].load_type
-                    if len(session_runtimes) == 1
-                    else max(session_runtimes, key=lambda s: s.time_remaining_hours).load_type
+            advice = self._outdoor_advice(update, spec, conditions, psychrometrics, simulation)
+            if available:
+                self._announce_dry(update, spec, session)
+                self._announce_rain(update, spec, session, conditions, simulation, advice)
+                self._announce_advice(update, spec, session, advice)
+            results.append((simulation, advice))
+            loads.append(
+                _load_data(
+                    spec,
+                    session,
+                    update.now,
+                    simulation.hours,
+                    available=available,
+                    rain_alert=advice.rain_risk and open_air,
                 )
-                if advice.rain_risk and zone_type == ZONE_TYPE_OUTDOOR:
-                    status = STATUS_RAIN_ALERT
-                elif all(s.status == STATUS_DRY for s in session_runtimes):
-                    status = STATUS_DRY
-                else:
-                    status = STATUS_DRYING
-            else:
-                load_type = next_load_type
-                progress_pct = 0.0
-                time_remaining = None
-                estimated_ready = None
-                started_at = None
-                finishes_after_sunset = (
-                    next_sunset is not None
-                    and (now + timedelta(hours=sim_normal.hours)) > next_sunset
-                )
-                advice = evaluate_outdoor_advice(
-                    zone_out,
-                    psy,
-                    sim_normal,
-                    zone_type=zone_type,
-                    wind_gust_threshold_kmh=gust_threshold,
-                    finishes_after_sunset=finishes_after_sunset,
-                )
-                status = STATUS_IDLE
+            )
+        if results:
+            # Rain risk for any load outranks the load that takes longest
+            simulation, advice = max(results, key=lambda r: (r[1].rain_risk, r[0].hours))
+        else:
+            simulation = normal
+            advice = self._outdoor_advice(update, spec, conditions, psychrometrics, simulation)
+        rain_soon = not conditions.is_raining and simulation.rain_expected
 
-            rain_soon_flag = not zone_out.is_raining and sim_for_attrs.rain_expected
-            if zone_available:
-                outdoor_normal_hours[spec.zone_id] = (
-                    spec.name,
-                    sim_normal.hours,
-                    zone_out.is_raining or (rain_soon_flag and zone_type == ZONE_TYPE_OUTDOOR),
-                )
-            else:
-                advice = _without_advice(advice)
-            outdoor_results[spec.zone_id] = ZoneRuntimeData(
-                spec=spec,
-                subentry=sub,
-                suggested_area=self._area_name_for(sub.data.get(CONF_AREA_ID)),
-                status=status,
-                load_type=load_type,
-                next_load_type=next_load_type,
-                session_active=bool(session_runtimes),
-                active_loads_count=len(session_runtimes),
-                sessions=session_runtimes,
-                started_at=started_at,
-                progress_pct=round(progress_pct, 1),
-                estimate_normal_hours=round(sim_normal.hours, 1),
-                time_remaining_hours=(
-                    round(time_remaining, 1) if time_remaining is not None else None
+        return _OutdoorZone(
+            conditions=conditions,
+            normal_hours=normal.hours,
+            rain=conditions.is_raining or (rain_soon and open_air),
+            data=ZoneRuntimeData(
+                **self._common_zone_data(
+                    sub, spec, loads, available, rain_alert=advice.rain_risk and open_air
                 ),
-                estimated_ready=estimated_ready,
-                psychrometrics=psy,
-                outdoor_ah_gm3=round(psy.absolute_humidity_gm3, 1),
+                psychrometrics=psychrometrics,
+                advice=advice if available else _without_advice(advice),
+                estimate_normal_hours=round(normal.hours, 1),
+                rate_pct_h=round(normal.current_rate_pct_h, 2),
+                outdoor_ah_gm3=round(psychrometrics.absolute_humidity_gm3, 1),
                 delta_ah_gm3=0.0,
-                advice=advice,
-                rain_expected_at=sim_for_attrs.first_rain_at if rain_soon_flag else None,
-                rain_probability=sim_for_attrs.first_rain_prob if rain_soon_flag else 0,
-                max_wind_gust_kmh=round(sim_for_attrs.max_wind_gust_kmh, 1),
-                exceeds_48h=sim_for_attrs.exceeds_48h,
-                rate_pct_h=round(sim_normal.current_rate_pct_h, 2),
-                manual_boost=False,
-                has_manual_boost=False,
-                manual_calibration_factor=round(manual_cal, 3),
-                auto_calibration_factor=round(auto_cal, 3),
-                auto_calibration_samples=auto_samples,
-                effective_calibration_factor=round(eff_cal, 3),
-                available=zone_available,
+                rain_expected_at=simulation.first_rain_at if rain_soon else None,
+                rain_probability=simulation.first_rain_prob if rain_soon else 0,
+                max_wind_gust_kmh=round(simulation.max_wind_gust_kmh, 1),
+                exceeds_48h=simulation.exceeds_48h,
+            ),
+        )
+
+    def _update_indoor_zone(
+        self, update: _Update, sub: ConfigSubentry, best_outdoor: _OutdoorZone | None
+    ) -> _IndoorZone:
+        """Advance the loads in an indoor zone and evaluate it."""
+        spec = self._zone_spec(sub)
+        conditions, available = self._build_indoor_conditions(update, sub)
+        psychrometrics = compute_psychrometrics(conditions.temp_c, conditions.rh_pct)
+        rate = compute_indoor_rate(conditions, spec.calibration_factor)
+        schedule = self._indoor_schedule(update, spec, conditions)
+        normal_hours = estimate_indoor_schedule_hours(TOTAL_EFFECTIVE_UNITS, schedule)
+        self._set_zone_rate(spec.zone_id, available, rate, False)
+
+        boost_schedule: list[ScheduleSlot] | None = None
+        normal_boost_hours: float | None = None
+        boosted = _with_boost(conditions, sub) if available else None
+        if boosted is not None:
+            boost_schedule = self._indoor_schedule(update, spec, boosted)
+            normal_boost_hours = round(
+                estimate_indoor_schedule_hours(TOTAL_EFFECTIVE_UNITS, boost_schedule), 1
             )
 
-        best_safe_outdoor: tuple[str, float] | None = None
-        for name, hrs, has_rain in outdoor_normal_hours.values():
-            if has_rain:
-                continue
-            if best_safe_outdoor is None or hrs < best_safe_outdoor[1]:
-                best_safe_outdoor = (name, hrs)
-
-        # Second pass: evaluate indoor zones
-        all_zones: dict[str, ZoneRuntimeData] = dict(outdoor_results)
-        indoor_meta: dict[
-            str,
-            tuple[
-                ZoneSpec,
-                float,
-                bool,
-                IndoorConditions,
-                IndoorConditions | None,
-                list[tuple[datetime, float, float, bool]],
-                list[tuple[datetime, float, float, bool]] | None,
-            ],
-        ] = {}
-
-        for sub in subentries:
-            zone_type = str(sub.data.get(CONF_ZONE_TYPE, ZONE_TYPE_INDOOR))
-            if zone_type != ZONE_TYPE_INDOOR:
-                continue
-
-            manual_cal = float(
-                sub.data.get(CONF_CALIBRATION_FACTOR, DEFAULT_CALIBRATION_FACTOR)
-            )
-            auto_cal, auto_samples = self._auto_calibration_info(sub.subentry_id)
-            eff_cal = clamp(manual_cal * auto_cal, MIN_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR)
-
-            spec = ZoneSpec(
-                zone_id=sub.subentry_id,
-                name=sub.title,
-                zone_type=zone_type,
-                calibration_factor=eff_cal,
-            )
-            temp_c, wait_in_t = self._read_float_cached(sub.data.get(CONF_TEMP_SENSOR), now)
-            rh_pct, wait_in_h = self._read_float_cached(sub.data.get(CONF_HUMIDITY_SENSOR), now)
-            if wait_in_t or wait_in_h:
-                any_waiting_startup = True
-            available = temp_c is not None and rh_pct is not None
-            temp_val = temp_c if temp_c is not None else 20.0
-            rh_val = clamp(rh_pct if rh_pct is not None else 55.0, 1.0, 100.0)
-
-            window_sensors = list(sub.data.get(CONF_WINDOW_SENSORS) or [])
-            window_open = any(
-                (st := self.hass.states.get(eid)) is not None and st.state == STATE_ON
-                for eid in window_sensors
-            )
-
-            heater_entities = list(sub.data.get(CONF_HEATER_ENTITIES) or [])
-            heater_active = False
-            heater_target_temp: float | None = None
-            primary_heater = heater_entities[0] if heater_entities else None
-            for hid in heater_entities:
-                hst = self.hass.states.get(hid)
-                if hst is None or hst.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
-                    continue
-                target_c = climate_to_celsius(self.hass, hst.attributes.get("temperature"))
-                if heater_target_temp is None and target_c is not None:
-                    heater_target_temp = target_c
-                if hst.state in ("heat", "auto") and (
-                    target_c is None or target_c >= temp_val + 0.5
-                ):
-                    heater_active = True
-
-            dehum_entity = sub.data.get(CONF_DEHUMIDIFIER_ENTITY)
-            dehum_state = self.hass.states.get(dehum_entity) if dehum_entity else None
-            dehum_active = dehum_state is not None and dehum_state.state == STATE_ON
-
-            ac_entity = sub.data.get(CONF_AC_ENTITY)
-            ac_state = self.hass.states.get(ac_entity) if ac_entity else None
-            ac_mode = (
-                ac_state.state
-                if ac_state and ac_state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
-                else "off"
-            )
-
-            fan_entities = list(sub.data.get(CONF_FAN_ENTITIES) or [])
-            fan_active = any(
-                (st := self.hass.states.get(eid)) is not None and st.state == STATE_ON
-                for eid in fan_entities
-            )
-            primary_fan = fan_entities[0] if fan_entities else None
-
-            has_manual_boost = bool(sub.data.get(CONF_HAS_MANUAL_BOOST, False))
-            manual_boost = (
-                self.store.manual_boosts.get(spec.zone_id, False)
-                if has_manual_boost
-                else False
-            )
-
-            room_psy = compute_psychrometrics(temp_val, rh_val)
-            # Without outdoor readings assume outdoor air like the room's, which
-            # neither favors nor discourages opening a window
-            outdoor_ah = (
-                base_outdoor_psy.absolute_humidity_gm3
-                if base_available
-                else room_psy.absolute_humidity_gm3
-            )
-            indoor_cond = IndoorConditions(
-                temp_c=temp_val,
-                rh_pct=rh_val,
-                outdoor_ah_gm3=outdoor_ah,
-                window_open=window_open,
-                heater_active=heater_active,
-                heating_schedule_on=heating_schedule_on,
-                dehumidifier_active=dehum_active,
-                ac_mode=ac_mode,
-                fan_active=fan_active,
-                manual_boost_active=manual_boost,
-            )
-            rate = compute_indoor_rate(indoor_cond, spec.calibration_factor)
-            indoor_sched = build_indoor_schedule_from_conditions(
-                cond=indoor_cond,
-                calibration_factor=spec.calibration_factor,
-                now_dt=now,
-                local_tz=local_tz,
-                weekly_blocks=heating_weekly_blocks,
-                next_event=heating_next_event,
-            )
-            est_normal = estimate_indoor_schedule_hours(TOTAL_EFFECTIVE_UNITS, indoor_sched)
-
-            boost_cond: IndoorConditions | None = None
-            boost_sched: list[tuple[datetime, float, float, bool]] | None = None
-            est_normal_boost: float | None = None
-            if (
-                available
-                and not (manual_boost or fan_active or ac_mode != "off" or dehum_active)
-                and (has_manual_boost or bool(fan_entities) or bool(ac_entity) or bool(dehum_entity))
-            ):
-                if dehum_entity:
-                    boost_cond = replace(indoor_cond, dehumidifier_active=True)
-                elif ac_entity:
-                    boost_cond = replace(indoor_cond, ac_mode="dry" if temp_val >= 20.0 else "heat")
-                else:
-                    boost_cond = replace(indoor_cond, manual_boost_active=True)
-                boost_sched = build_indoor_schedule_from_conditions(
-                    cond=boost_cond,
-                    calibration_factor=spec.calibration_factor,
-                    now_dt=now,
-                    local_tz=local_tz,
-                    weekly_blocks=heating_weekly_blocks,
-                    next_event=heating_next_event,
+        sessions = self.store.sessions.get(spec.zone_id, [])
+        loads: list[SessionRuntimeData] = []
+        for session in sessions:
+            units = self._advance_load(update, spec, session)
+            self._announce_dry(update, spec, session)
+            boost_hours: float | None = None
+            if boost_schedule is not None and session.progress_pct < 100.0:
+                boost_hours = estimate_indoor_schedule_hours(units, boost_schedule)
+            loads.append(
+                _load_data(
+                    spec,
+                    session,
+                    update.now,
+                    estimate_indoor_schedule_hours(units, schedule),
+                    available=available,
+                    boost_hours=boost_hours,
                 )
-                est_normal_boost = round(
-                    estimate_indoor_schedule_hours(TOTAL_EFFECTIVE_UNITS, boost_sched), 1
-                )
-
-            indoor_meta[spec.zone_id] = (
-                spec,
-                rate,
-                available,
-                indoor_cond,
-                boost_cond,
-                indoor_sched,
-                boost_sched,
             )
 
-            next_load_type = self.store.load_types.get(spec.zone_id, default_load)
-            if next_load_type not in LOAD_TYPES:
-                next_load_type = LOAD_NORMAL
+        advice = self._indoor_advice(
+            update,
+            sub,
+            conditions,
+            psychrometrics,
+            max((load.time_remaining_hours for load in loads), default=normal_hours),
+            best_outdoor,
+        )
+        if available:
+            for session in sessions:
+                self._announce_advice(update, spec, session, advice)
 
-            self._set_zone_rate(spec.zone_id, available, rate, False)
-            zone_sessions = self.store.sessions.get(spec.zone_id, [])
-            session_runtimes: list[SessionRuntimeData] = []
-
-            if zone_sessions:
-                for session in zone_sessions:
-                    if not session.session_id:
-                        session.session_id = uuid4().hex[:8]
-                        important_dirty = True
-                    if self._credit_drying(session, spec.zone_id, now):
-                        store_dirty = True
-                    rem_units = remaining_effective_units(session.progress_pct) * load_factor_for(
-                        session.load_type
-                    )
-                    s_remaining = estimate_indoor_schedule_hours(rem_units, indoor_sched)
-                    s_ready = ready_at(now, s_remaining)
-                    s_rem_boost: float | None = None
-                    s_ready_boost: datetime | None = None
-                    if boost_sched is not None and session.progress_pct < 100.0:
-                        s_rem_boost_raw = estimate_indoor_schedule_hours(rem_units, boost_sched)
-                        s_rem_boost = round(s_rem_boost_raw, 1)
-                        s_ready_boost = ready_at(now, s_rem_boost_raw)
-                    s_status = STATUS_DRY if session.progress_pct >= 100.0 else STATUS_DRYING
-
-                    if session.progress_pct >= 100.0 and not session.dry_event_sent:
-                        session.dry_event_sent = True
-                        important_dirty = True
-                        events_to_fire.append(
-                            (
-                                EVENT_ESTIMATED_DRY,
-                                {
-                                    "entry_id": self.entry.entry_id,
-                                    "session_id": session.session_id,
-                                    "label": session.label,
-                                    "zone_id": spec.zone_id,
-                                    "zone_name": spec.name,
-                                    "load_type": session.load_type,
-                                },
-                            )
-                        )
-
-                    session_runtimes.append(
-                        SessionRuntimeData(
-                            session_id=session.session_id,
-                            zone_id=spec.zone_id,
-                            zone_name=spec.name,
-                            label=session.label,
-                            load_type=session.load_type,
-                            status=s_status,
-                            started_at=session.started_at,
-                            progress_pct=round(session.progress_pct, 1),
-                            delivered_units=round(session.delivered_units, 1),
-                            time_remaining_hours=round(s_remaining, 1),
-                            estimated_ready=s_ready if session.progress_pct < 100.0 else None,
-                            time_remaining_boost_hours=s_rem_boost,
-                            estimated_ready_boost=s_ready_boost,
-                            available=available,
-                        )
-                    )
-
-                all_session_runtimes.extend(session_runtimes)
-                progress_pct = min(s.progress_pct for s in session_runtimes)
-                longest_rt = max(session_runtimes, key=lambda s: s.time_remaining_hours)
-                time_remaining = longest_rt.time_remaining_hours
-                time_remaining_boost = longest_rt.time_remaining_boost_hours
-                estimated_ready_boost = longest_rt.estimated_ready_boost
-                estimated_ready = _all_ready_at(session_runtimes)
-                started_at = min(s.started_at for s in session_runtimes)
-                load_type = (
-                    session_runtimes[0].load_type
-                    if len(session_runtimes) == 1
-                    else longest_rt.load_type
-                )
-                status = (
-                    STATUS_DRY
-                    if all(s.status == STATUS_DRY for s in session_runtimes)
-                    else STATUS_DRYING
-                )
-                eval_hours = time_remaining
-            else:
-                load_type = next_load_type
-                progress_pct = 0.0
-                time_remaining = None
-                time_remaining_boost = None
-                estimated_ready = None
-                estimated_ready_boost = None
-                started_at = None
-                status = STATUS_IDLE
-                eval_hours = est_normal
-
-            advice = evaluate_indoor_advice(
-                indoor_cond,
-                room_psy,
-                outdoor_temp_c=base_outdoor.temp_c if base_available else temp_val,
-                outdoor_is_raining=base_outdoor.is_raining,
-                has_dehumidifier=bool(dehum_entity),
-                dehumidifier_entity=dehum_entity,
-                has_ac=bool(ac_entity),
-                ac_entity=ac_entity,
-                has_fan=bool(fan_entities),
-                fan_entity=primary_fan,
-                has_heater=bool(heater_entities),
-                heater_entity=primary_heater,
-                has_manual_boost=has_manual_boost,
-                manual_boost_entity=None,
-                has_heating_schedule=bool(schedule_entity),
-                heater_target_temp=heater_target_temp,
-                mold_rh_threshold=mold_threshold,
-                estimated_hours=eval_hours,
-                best_outdoor_hours=best_safe_outdoor[1] if best_safe_outdoor else None,
-                best_outdoor_name=best_safe_outdoor[0] if best_safe_outdoor else None,
-            )
-
-            if not available:
-                advice = _without_advice(advice)
-
-            for session in zone_sessions:
-                if available and session.last_primary_advice != advice.primary_code:
-                    prev = session.last_primary_advice
-                    session.last_primary_advice = advice.primary_code
-                    important_dirty = True
-                    if prev is not None:
-                        events_to_fire.append(
-                            (
-                                EVENT_ADVICE_CHANGED,
-                                {
-                                    "entry_id": self.entry.entry_id,
-                                    "session_id": session.session_id,
-                                    "label": session.label,
-                                    "zone_id": spec.zone_id,
-                                    "zone_name": spec.name,
-                                    "previous_advice": prev,
-                                    "primary_advice": advice.primary_code,
-                                },
-                            )
-                        )
-
-            all_zones[spec.zone_id] = ZoneRuntimeData(
-                spec=spec,
-                subentry=sub,
-                suggested_area=self._area_name_for(sub.data.get(CONF_AREA_ID)),
-                status=status,
-                load_type=load_type,
-                next_load_type=next_load_type,
-                session_active=bool(session_runtimes),
-                active_loads_count=len(session_runtimes),
-                sessions=session_runtimes,
-                started_at=started_at,
-                progress_pct=round(progress_pct, 1),
-                estimate_normal_hours=round(est_normal, 1),
-                time_remaining_hours=(
-                    round(time_remaining, 1) if time_remaining is not None else None
+        return _IndoorZone(
+            conditions=conditions,
+            rate_pct_h=rate,
+            schedule=schedule,
+            boost_schedule=boost_schedule,
+            data=ZoneRuntimeData(
+                **self._common_zone_data(sub, spec, loads, available),
+                psychrometrics=psychrometrics,
+                advice=advice if available else _without_advice(advice),
+                estimate_normal_hours=round(normal_hours, 1),
+                estimate_normal_boost_hours=normal_boost_hours,
+                rate_pct_h=round(rate, 2),
+                outdoor_ah_gm3=(
+                    round(conditions.outdoor_ah_gm3, 1) if update.outdoor_available else None
                 ),
-                estimated_ready=estimated_ready,
-                psychrometrics=room_psy,
-                outdoor_ah_gm3=round(outdoor_ah, 1) if base_available else None,
                 delta_ah_gm3=(
-                    round(room_psy.absolute_humidity_gm3 - outdoor_ah, 1)
-                    if base_available
+                    round(psychrometrics.absolute_humidity_gm3 - conditions.outdoor_ah_gm3, 1)
+                    if update.outdoor_available
                     else None
                 ),
-                advice=advice,
-                rain_expected_at=None,
-                rain_probability=0,
-                max_wind_gust_kmh=None,
-                exceeds_48h=False,
-                rate_pct_h=round(rate, 2),
-                manual_boost=manual_boost,
-                has_manual_boost=has_manual_boost,
-                manual_calibration_factor=round(manual_cal, 3),
-                auto_calibration_factor=round(auto_cal, 3),
-                auto_calibration_samples=auto_samples,
-                effective_calibration_factor=round(eff_cal, 3),
-                available=available,
-                estimate_normal_boost_hours=est_normal_boost,
-                time_remaining_boost_hours=time_remaining_boost,
-                estimated_ready_boost=estimated_ready_boost,
-            )
-
-        if important_dirty or (
-            store_dirty
-            and (
-                self._last_passive_save is None
-                or (now - self._last_passive_save) >= timedelta(minutes=PASSIVE_SAVE_INTERVAL_MINUTES)
-            )
-        ):
-            await self.store.async_save()
-            self._last_passive_save = now
-
-        for event_name, payload in events_to_fire:
-            self.hass.bus.async_fire(event_name, payload)
-
-        # Third pass: compute per-load move alternatives and optimal move timing across all other zones
-        for sess_rt in all_session_runtimes:
-            if sess_rt.progress_pct >= 100.0 or not sess_rt.available:
-                sess_rt.move_alternatives = []
-                continue
-            src_outdoor_sched = None
-            src_open_air = False
-            src_indoor_rate: float | None = None
-            src_indoor_cond: IndoorConditions | None = None
-            src_indoor_spec: ZoneSpec | None = None
-            src_indoor_sched = None
-            if sess_rt.zone_id in outdoor_sim_inputs:
-                src_spec, src_out = outdoor_sim_inputs[sess_rt.zone_id]
-                src_outdoor_sched = build_outdoor_schedule(
-                    src_out, forecast, src_spec, rain_threshold, now
-                )
-                src_open_air = src_spec.zone_type == ZONE_TYPE_OUTDOOR
-            elif sess_rt.zone_id in indoor_meta:
-                src_indoor_spec, src_indoor_rate, _, src_indoor_cond, _, src_indoor_sched, _ = (
-                    indoor_meta[sess_rt.zone_id]
-                )
-
-            alts: list[MoveAlternative] = []
-            for dst_id, (dst_spec, dst_out) in outdoor_sim_inputs.items():
-                if dst_id == sess_rt.zone_id or not outdoor_results[dst_id].available:
-                    continue
-                eff_src_out_sched = src_outdoor_sched
-                if eff_src_out_sched is None and src_indoor_cond is not None and src_indoor_spec is not None:
-                    dst_out_sched = build_outdoor_schedule(
-                        dst_out, forecast, dst_spec, rain_threshold, now
-                    )
-                    eff_src_out_sched = build_indoor_schedule_from_conditions(
-                        cond=src_indoor_cond,
-                        calibration_factor=src_indoor_spec.calibration_factor,
-                        now_dt=now,
-                        template_schedule=dst_out_sched,
-                        local_tz=local_tz,
-                        weekly_blocks=heating_weekly_blocks,
-                        next_event=heating_next_event,
-                    )
-                alts.append(
-                    compute_move_alternative_outdoor(
-                        dst_spec=dst_spec,
-                        dst_current=dst_out,
-                        forecast=forecast,
-                        progress_pct=sess_rt.progress_pct,
-                        load_type=sess_rt.load_type,
-                        current_remaining_hours=sess_rt.time_remaining_hours,
-                        rain_prob_threshold=rain_threshold,
-                        now_dt=now,
-                        src_schedule=eff_src_out_sched,
-                        src_open_air=src_open_air,
-                        src_indoor_rate=src_indoor_rate,
-                    )
-                )
-            for dst_id, (
-                dst_spec,
-                dst_rate,
-                dst_avail,
-                dst_cond,
-                _dst_boost_cond,
-                dst_full_sched,
-                dst_boost_sched,
-            ) in indoor_meta.items():
-                if dst_id == sess_rt.zone_id or not dst_avail:
-                    continue
-                if src_outdoor_sched is not None:
-                    eff_in_src_sched = src_outdoor_sched
-                    eff_dst_sched = build_indoor_schedule_from_conditions(
-                        cond=dst_cond,
-                        calibration_factor=dst_spec.calibration_factor,
-                        now_dt=now,
-                        template_schedule=src_outdoor_sched,
-                        local_tz=local_tz,
-                        weekly_blocks=heating_weekly_blocks,
-                        next_event=heating_next_event,
-                    )
-                else:
-                    eff_in_src_sched = src_indoor_sched
-                    eff_dst_sched = dst_full_sched
-                alts.append(
-                    compute_move_alternative_indoor(
-                        dst_spec=dst_spec,
-                        dst_rate_pct_h=dst_rate,
-                        progress_pct=sess_rt.progress_pct,
-                        load_type=sess_rt.load_type,
-                        current_remaining_hours=sess_rt.time_remaining_hours,
-                        now_dt=now,
-                        src_schedule=eff_in_src_sched,
-                        src_open_air=src_open_air,
-                        dst_schedule=eff_dst_sched,
-                        dst_boost_schedule=dst_boost_sched,
-                    )
-                )
-            alts.sort(key=lambda a: (a.rain_risk, a.time_remaining_hours))
-            sess_rt.move_alternatives = alts
-
-        if any_waiting_startup:
-            self._schedule_startup_retry()
-
-        all_session_runtimes.sort(key=lambda s: s.started_at)
-        best_zone = select_best_zone(all_zones.values())
-        return AirDryData(
-            zones=all_zones,
-            best_zone_id=best_zone.spec.zone_id if best_zone else None,
-            best_zone_name=best_zone.spec.name if best_zone else None,
-            active_sessions_count=len(all_session_runtimes),
-            sessions=all_session_runtimes,
-            outdoor_conditions=base_outdoor,
+                manual_boost=conditions.manual_boost_active,
+                has_manual_boost=bool(sub.data.get(CONF_HAS_MANUAL_BOOST)),
+            ),
         )
+
+    def _zone_spec(self, sub: ConfigSubentry) -> ZoneSpec:
+        """Return the zone's configuration with its manual and learned calibration."""
+        manual = _manual_calibration(sub)
+        learned, _ = self._auto_calibration_info(sub.subentry_id)
+        return ZoneSpec(
+            zone_id=sub.subentry_id,
+            name=sub.title,
+            zone_type=str(sub.data.get(CONF_ZONE_TYPE, ZONE_TYPE_INDOOR)),
+            wind_exposure=str(sub.data.get(CONF_WIND_EXPOSURE, WIND_EXPOSED)),
+            sun_exposure=str(sub.data.get(CONF_SUN_EXPOSURE, SUN_FULL)),
+            calibration_factor=clamp(
+                manual * learned, MIN_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR
+            ),
+        )
+
+    def _common_zone_data(
+        self,
+        sub: ConfigSubentry,
+        spec: ZoneSpec,
+        loads: list[SessionRuntimeData],
+        available: bool,
+        rain_alert: bool = False,
+    ) -> dict[str, Any]:
+        """Return the fields of ZoneRuntimeData that indoor and outdoor zones share."""
+        next_load_type = self.store.load_types.get(
+            spec.zone_id, str(self._option(CONF_DEFAULT_LOAD_TYPE, LOAD_NORMAL))
+        )
+        if next_load_type not in LOAD_TYPES:
+            next_load_type = LOAD_NORMAL
+        longest = max(loads, key=lambda load: load.time_remaining_hours, default=None)
+        if not loads:
+            status = STATUS_IDLE
+        elif rain_alert:
+            status = STATUS_RAIN_ALERT
+        elif all(load.status == STATUS_DRY for load in loads):
+            status = STATUS_DRY
+        else:
+            status = STATUS_DRYING
+        learned, samples = self._auto_calibration_info(spec.zone_id)
+        return {
+            "spec": spec,
+            "subentry": sub,
+            "suggested_area": self._area_name_for(sub.data.get(CONF_AREA_ID)),
+            "available": available,
+            "status": status,
+            "load_type": longest.load_type if longest else next_load_type,
+            "next_load_type": next_load_type,
+            "session_active": bool(loads),
+            "active_loads_count": len(loads),
+            "sessions": loads,
+            "started_at": min((load.started_at for load in loads), default=None),
+            "progress_pct": min((load.progress_pct for load in loads), default=0.0),
+            "time_remaining_hours": longest.time_remaining_hours if longest else None,
+            "time_remaining_boost_hours": longest.time_remaining_boost_hours if longest else None,
+            "estimated_ready": _all_ready_at(loads),
+            "estimated_ready_boost": longest.estimated_ready_boost if longest else None,
+            "manual_calibration_factor": round(_manual_calibration(sub), 3),
+            "auto_calibration_factor": round(learned, 3),
+            "auto_calibration_samples": samples,
+            "effective_calibration_factor": round(spec.calibration_factor, 3),
+        }
+
+    def _simulate_outdoor(
+        self, update: _Update, spec: ZoneSpec, conditions: OutdoorConditions, units: float
+    ) -> OutdoorSimulationResult:
+        return simulate_outdoor_drying(
+            remaining_units_normal=units,
+            current=conditions,
+            forecast=update.forecast,
+            zone=spec,
+            rain_prob_threshold=update.rain_threshold,
+            now_dt=update.now,
+        )
+
+    def _outdoor_advice(
+        self,
+        update: _Update,
+        spec: ZoneSpec,
+        conditions: OutdoorConditions,
+        psychrometrics: Psychrometrics,
+        simulation: OutdoorSimulationResult,
+    ) -> AdviceResult:
+        ready = ready_at(update.now, simulation.hours)
+        return evaluate_outdoor_advice(
+            conditions,
+            psychrometrics,
+            simulation,
+            zone_type=spec.zone_type,
+            wind_gust_threshold_kmh=float(
+                self._option(CONF_WIND_GUST_THRESHOLD, DEFAULT_WIND_GUST_THRESHOLD)
+            ),
+            finishes_after_sunset=update.next_sunset is not None
+            and (ready is None or ready > update.next_sunset),
+        )
+
+    def _indoor_schedule(
+        self,
+        update: _Update,
+        spec: ZoneSpec,
+        conditions: IndoorConditions,
+        template: list[ScheduleSlot] | None = None,
+    ) -> list[ScheduleSlot]:
+        return build_indoor_schedule_from_conditions(
+            cond=conditions,
+            calibration_factor=spec.calibration_factor,
+            now_dt=update.now,
+            template_schedule=template,
+            local_tz=dt_util.get_default_time_zone(),
+            weekly_blocks=update.heating_weekly_blocks,
+            next_event=update.heating_next_event,
+        )
+
+    def _is_on(self, entity_id: str | None) -> bool:
+        state = self.hass.states.get(entity_id) if entity_id else None
+        return state is not None and state.state == STATE_ON
+
+    def _build_indoor_conditions(
+        self, update: _Update, sub: ConfigSubentry
+    ) -> tuple[IndoorConditions, bool]:
+        """Return (conditions, available). Without readings the conditions hold placeholders."""
+        temp_c, waiting_t = self._read_float_cached(sub.data.get(CONF_TEMP_SENSOR), update.now)
+        rh_pct, waiting_h = self._read_float_cached(sub.data.get(CONF_HUMIDITY_SENSOR), update.now)
+        if waiting_t or waiting_h:
+            update.waiting = True
+        available = temp_c is not None and rh_pct is not None
+        temp_c = 20.0 if temp_c is None else temp_c
+        rh_pct = clamp(55.0 if rh_pct is None else rh_pct, 1.0, 100.0)
+
+        ac_entity = sub.data.get(CONF_AC_ENTITY)
+        ac_state = self.hass.states.get(ac_entity) if ac_entity else None
+        ac_known = ac_state and ac_state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+        # Without outdoor readings assume outdoor air like the room's, which
+        # neither favors nor discourages opening a window
+        outdoor_air = (
+            compute_psychrometrics(update.outdoor.temp_c, update.outdoor.rh_pct)
+            if update.outdoor_available
+            else compute_psychrometrics(temp_c, rh_pct)
+        )
+        conditions = IndoorConditions(
+            temp_c=temp_c,
+            rh_pct=rh_pct,
+            outdoor_ah_gm3=outdoor_air.absolute_humidity_gm3,
+            window_open=any(map(self._is_on, sub.data.get(CONF_WINDOW_SENSORS) or [])),
+            heater_active=self._heater_active(sub, temp_c),
+            heating_schedule_on=update.heating_on,
+            dehumidifier_active=self._is_on(sub.data.get(CONF_DEHUMIDIFIER_ENTITY)),
+            ac_mode=ac_state.state if ac_known else "off",
+            fan_active=any(map(self._is_on, sub.data.get(CONF_FAN_ENTITIES) or [])),
+            manual_boost_active=bool(sub.data.get(CONF_HAS_MANUAL_BOOST))
+            and self.store.manual_boosts.get(sub.subentry_id, False),
+        )
+        return conditions, available
+
+    def _heater_targets(self, sub: ConfigSubentry) -> list[tuple[str, float | None]]:
+        """Return (mode, target temperature) of each heater that is available."""
+        states = [
+            self.hass.states.get(entity_id) for entity_id in sub.data.get(CONF_HEATER_ENTITIES) or []
+        ]
+        return [
+            (state.state, climate_to_celsius(self.hass, state.attributes.get("temperature")))
+            for state in states
+            if state is not None and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+        ]
+
+    def _heater_active(self, sub: ConfigSubentry, room_temp_c: float) -> bool:
+        return any(
+            mode in ("heat", "auto") and (target is None or target >= room_temp_c + 0.5)
+            for mode, target in self._heater_targets(sub)
+        )
+
+    def _indoor_advice(
+        self,
+        update: _Update,
+        sub: ConfigSubentry,
+        conditions: IndoorConditions,
+        psychrometrics: Psychrometrics,
+        estimated_hours: float,
+        best_outdoor: _OutdoorZone | None,
+    ) -> AdviceResult:
+        dehumidifier = sub.data.get(CONF_DEHUMIDIFIER_ENTITY)
+        ac = sub.data.get(CONF_AC_ENTITY)
+        fans = sub.data.get(CONF_FAN_ENTITIES) or []
+        heaters = sub.data.get(CONF_HEATER_ENTITIES) or []
+        return evaluate_indoor_advice(
+            conditions,
+            psychrometrics,
+            outdoor_temp_c=(
+                update.outdoor.temp_c if update.outdoor_available else conditions.temp_c
+            ),
+            outdoor_is_raining=update.outdoor.is_raining,
+            has_dehumidifier=bool(dehumidifier),
+            dehumidifier_entity=dehumidifier,
+            has_ac=bool(ac),
+            ac_entity=ac,
+            has_fan=bool(fans),
+            fan_entity=fans[0] if fans else None,
+            has_heater=bool(heaters),
+            heater_entity=heaters[0] if heaters else None,
+            has_manual_boost=bool(sub.data.get(CONF_HAS_MANUAL_BOOST)),
+            manual_boost_entity=None,
+            has_heating_schedule=bool(self.entry.data.get(CONF_HEATING_SCHEDULE_ENTITY)),
+            heater_target_temp=_first_not_none(
+                *(target for _, target in self._heater_targets(sub))
+            ),
+            mold_rh_threshold=float(self._option(CONF_MOLD_RH_THRESHOLD, DEFAULT_MOLD_RH_THRESHOLD)),
+            estimated_hours=estimated_hours,
+            best_outdoor_hours=best_outdoor.normal_hours if best_outdoor else None,
+            best_outdoor_name=best_outdoor.data.spec.name if best_outdoor else None,
+        )
+
+    def _advance_load(self, update: _Update, spec: ZoneSpec, session: SessionState) -> float:
+        """Count the drying since the last update and return the effective units left."""
+        if not session.session_id:
+            session.session_id = uuid4().hex[:8]
+            update.sessions_changed = True
+        if self._credit_drying(session, spec.zone_id, update.now):
+            update.progress_changed = True
+        return remaining_effective_units(session.progress_pct) * load_factor_for(session.load_type)
+
+    def _announce(
+        self, update: _Update, event: str, spec: ZoneSpec, session: SessionState, **data: Any
+    ) -> None:
+        """Fire an event about a load once the update is saved."""
+        payload = {
+            "entry_id": self.entry.entry_id,
+            "session_id": session.session_id,
+            "label": session.label,
+            "zone_id": spec.zone_id,
+            "zone_name": spec.name,
+            **data,
+        }
+        update.events.append((event, payload))
+
+    def _announce_dry(self, update: _Update, spec: ZoneSpec, session: SessionState) -> None:
+        if session.progress_pct < 100.0 or session.dry_event_sent:
+            return
+        session.dry_event_sent = True
+        update.sessions_changed = True
+        self._announce(update, EVENT_ESTIMATED_DRY, spec, session, load_type=session.load_type)
+
+    def _announce_rain(
+        self,
+        update: _Update,
+        spec: ZoneSpec,
+        session: SessionState,
+        conditions: OutdoorConditions,
+        simulation: OutdoorSimulationResult,
+        advice: AdviceResult,
+    ) -> None:
+        """Alert once if rain threatens a load within 2 hours, and again for later rain."""
+        in_hours = simulation.first_rain_in_hours
+        imminent = conditions.is_raining or (in_hours is not None and in_hours <= 2)
+        if not (advice.rain_risk and imminent):
+            if not session.rain_alert_sent:
+                return
+            # Alert again for later rain, but not for every shower or
+            # forecast change in the same wet spell
+            if session.rain_clear_since is None:
+                session.rain_clear_since = update.now
+            elif update.now - session.rain_clear_since >= timedelta(
+                minutes=RAIN_ALERT_REARM_MINUTES
+            ):
+                session.rain_clear_since = None
+                session.rain_alert_sent = False
+                update.sessions_changed = True
+            return
+        session.rain_clear_since = None
+        if session.rain_alert_sent:
+            return
+        session.rain_alert_sent = True
+        update.sessions_changed = True
+        self._announce(
+            update,
+            EVENT_RAIN_ALERT,
+            spec,
+            session,
+            raining_now=conditions.is_raining,
+            rain_expected_at=(
+                simulation.first_rain_at.isoformat() if simulation.first_rain_at else None
+            ),
+            rain_probability=simulation.first_rain_prob,
+        )
+
+    def _announce_advice(
+        self, update: _Update, spec: ZoneSpec, session: SessionState, advice: AdviceResult
+    ) -> None:
+        previous = session.last_primary_advice
+        if previous == advice.primary_code:
+            return
+        session.last_primary_advice = advice.primary_code
+        update.sessions_changed = True
+        if previous is not None:
+            self._announce(
+                update,
+                EVENT_ADVICE_CHANGED,
+                spec,
+                session,
+                previous_advice=previous,
+                primary_advice=advice.primary_code,
+            )
+
+    def _find_move_alternatives(
+        self,
+        update: _Update,
+        load: SessionRuntimeData,
+        outdoor: dict[str, _OutdoorZone],
+        indoor: dict[str, _IndoorZone],
+    ) -> list[MoveAlternative]:
+        """Estimate moving a load to each other zone, now or at the best time."""
+
+        def _outdoor_schedule(zone: _OutdoorZone) -> list[ScheduleSlot]:
+            return build_outdoor_schedule(
+                zone.conditions, update.forecast, zone.data.spec, update.rain_threshold, update.now
+            )
+
+        from_outdoor = outdoor.get(load.zone_id)
+        from_indoor = indoor.get(load.zone_id)
+        open_air = from_outdoor is not None and from_outdoor.data.spec.zone_type == ZONE_TYPE_OUTDOOR
+        outdoor_schedule = _outdoor_schedule(from_outdoor) if from_outdoor else None
+
+        alternatives: list[MoveAlternative] = []
+        for zone_id, target in outdoor.items():
+            if zone_id == load.zone_id or not target.data.available:
+                continue
+            source_schedule = outdoor_schedule
+            if from_indoor:
+                # Both schedules need the same time slots
+                source_schedule = self._indoor_schedule(
+                    update,
+                    from_indoor.data.spec,
+                    from_indoor.conditions,
+                    template=_outdoor_schedule(target),
+                )
+            alternatives.append(
+                compute_move_alternative_outdoor(
+                    dst_spec=target.data.spec,
+                    dst_current=target.conditions,
+                    forecast=update.forecast,
+                    progress_pct=load.progress_pct,
+                    load_type=load.load_type,
+                    current_remaining_hours=load.time_remaining_hours,
+                    rain_prob_threshold=update.rain_threshold,
+                    now_dt=update.now,
+                    src_schedule=source_schedule,
+                    src_open_air=open_air,
+                )
+            )
+        for zone_id, target in indoor.items():
+            if zone_id == load.zone_id or not target.data.available:
+                continue
+            target_schedule = target.schedule
+            if outdoor_schedule is not None:
+                target_schedule = self._indoor_schedule(
+                    update, target.data.spec, target.conditions, template=outdoor_schedule
+                )
+            alternatives.append(
+                compute_move_alternative_indoor(
+                    dst_spec=target.data.spec,
+                    dst_rate_pct_h=target.rate_pct_h,
+                    progress_pct=load.progress_pct,
+                    load_type=load.load_type,
+                    current_remaining_hours=load.time_remaining_hours,
+                    now_dt=update.now,
+                    src_schedule=from_indoor.schedule if from_indoor else outdoor_schedule,
+                    src_open_air=open_air,
+                    dst_schedule=target_schedule,
+                    dst_boost_schedule=target.boost_schedule,
+                )
+            )
+        alternatives.sort(key=lambda a: (a.rain_risk, a.time_remaining_hours))
+        return alternatives
 
     def resolve_zone_id(self, zone_ref: str) -> str:
         """Resolve a zone subentry_id or case-insensitive zone name."""
