@@ -4,7 +4,8 @@ blueprint:
     Manage one or multiple concurrent AirDry loads directly from Telegram using a command
     (default /tender) and inline buttons to pick zone and load type, add extra loads even
     inside the same zone, move loads individually, apply recommended climate actions, and
-    close loads with censoring-safe dryness feedback.
+    close loads with censoring-safe dryness feedback. Optionally keeps the active status
+    message silently updated on a schedule while laundry is drying.
   domain: automation
   author: "@jimartincorral"
   source_url: https://github.com/jimartincorral/ha-airdry/blob/main/blueprints/automation/airdry/telegram_drying_flow.yaml
@@ -44,6 +45,38 @@ blueprint:
           description: Exact AirDry zone name or subentry ID (e.g. Laundry room).
           selector:
             text:
+    live_updates:
+      name: Live status message updates
+      icon: mdi:update
+      collapsed: true
+      input:
+        live_message_tracker:
+          name: Active Telegram message tracker (optional)
+          description: >
+            Optional input_text helper (without initial value, max length 100) used to
+            silently edit the active AirDry status message with updated remaining time.
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: input_text
+        live_update_interval_minutes:
+          name: Live update interval
+          description: How often to silently edit the active status message while loads are drying.
+          default: "15"
+          selector:
+            select:
+              options:
+                - label: Every 5 minutes
+                  value: "5"
+                - label: Every 10 minutes
+                  value: "10"
+                - label: Every 15 minutes
+                  value: "15"
+                - label: Every 30 minutes
+                  value: "30"
+                - label: Every 60 minutes
+                  value: "60"
     alerts:
       name: Optional proactive alerts
       icon: mdi:bell-ring-outline
@@ -63,6 +96,10 @@ blueprint:
 mode: queued
 max: 10
 
+trigger_variables:
+  tracker_entity: !input live_message_tracker
+  update_interval: !input live_update_interval_minutes
+
 variables:
   default_chat_id: !input telegram_chat_id
   cmd_expected: !input command_name
@@ -70,6 +107,9 @@ variables:
   z2: !input zone_2
   send_dry_alert: !input enable_dry_alert
   send_rain_alert: !input enable_rain_alert
+  tracker_valid: >-
+    {% set ent = tracker_entity | default('', true) | string %}
+    {{ ent.startswith('input_text.') and states(ent) not in ['unknown', 'unavailable'] }}
 
 triggers:
   - trigger: event
@@ -84,6 +124,25 @@ triggers:
   - trigger: event
     event_type: airdry_rain_alert
     id: rain_alert
+  - trigger: template
+    id: live_tick
+    value_template: >-
+      {% set ent = tracker_entity | default('', true) | string %}
+      {% if ent.startswith('input_text.') %}
+        {% set raw = states(ent) %}
+        {% set parts = raw.split(':') %}
+        {% if parts | length >= 2 and parts[0] | is_number and parts[1] | is_number %}
+          {% set mode = parts[2] if parts | length >= 3 else 'live' %}
+          {% set ts = parts[3] | int(0) if parts | length >= 4 else 0 %}
+          {% set age = as_timestamp(now()) - ts %}
+          {% set iv = [update_interval | int(15), 5] | max %}
+          {{ (now().minute % iv) == 0 and age >= 60 and (mode != 'menu' or age >= 300) }}
+        {% else %}
+          false
+        {% endif %}
+      {% else %}
+        false
+      {% endif %}
 
 actions:
   - choose:
@@ -117,7 +176,9 @@ actions:
                     {% for s in sessions %}
                       {% set zd = zmap.by_id.get(s.zone_id, {}) %}
                       {% set lbl = (' · ' ~ s.label) if s.label else '' %}
-                      {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · Remaining: ~' ~ s.time_remaining_hours ~ 'h\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' '))] %}
+                      {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
+                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt) %}
+                      {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · ' ~ rem_txt ~ '\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' '))] %}
                     {% endfor %}
                     {% set ns.lines = ns.lines + ['\nUpdated: ' ~ now().strftime('%H:%M:%S')] %}
                     {{ ns.lines | join('\n') }}
@@ -141,11 +202,22 @@ actions:
                     {% set ns.rows = ns.rows + [[['➕ Add load', '/airdry_add'], ['🔄 Refresh', '/airdry_ref']]] %}
                     {{ ns.rows }}
               - action: telegram_bot.send_message
+                response_variable: sent_msg
                 data:
                   chat_id: "{{ chat_id }}"
                   parse_mode: plain_text
                   message: "{{ status_text }}"
                   inline_keyboard: "{{ kb }}"
+              - variables:
+                  sent_msg_id: "{{ (sent_msg.chats[0].message_id if (sent_msg is defined and sent_msg is mapping and sent_msg.chats is defined and sent_msg.chats | length > 0) else (sent_msg.message_id if (sent_msg is defined and sent_msg is mapping and sent_msg.message_id is defined) else '')) | string | trim }}"
+              - if:
+                  - "{{ tracker_valid and sent_msg_id != '' }}"
+                then:
+                  - action: input_text.set_value
+                    target:
+                      entity_id: "{{ tracker_entity }}"
+                    data:
+                      value: "{{ chat_id }}:{{ sent_msg_id }}:live:{{ as_timestamp(now()) | int }}"
             else:
               - action: telegram_bot.send_message
                 data:
@@ -167,6 +239,15 @@ actions:
               cb_id: "{{ trigger.event.data.id }}"
               msg_id: "{{ trigger.event.data.message.message_id }}"
               chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
+          - if:
+              - "{{ tracker_valid }}"
+              - "{% set raw = states(tracker_entity) %}{{ raw.startswith(chat_id ~ ':' ~ msg_id ~ ':') or raw == (chat_id ~ ':' ~ msg_id) }}"
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: "{{ tracker_entity }}"
+                data:
+                  value: "{{ chat_id }}:{{ msg_id }}:menu:{{ as_timestamp(now()) | int }}"
           - action: airdry.evaluate
             response_variable: eval_data
           - variables:
@@ -206,6 +287,15 @@ actions:
               chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
               zkey: "{{ 'z1' if trigger.event.data.data == '/airdry_pick_z1' else 'z2' }}"
               zname: "{{ z1 if trigger.event.data.data == '/airdry_pick_z1' else z2 }}"
+          - if:
+              - "{{ tracker_valid }}"
+              - "{% set raw = states(tracker_entity) %}{{ raw.startswith(chat_id ~ ':' ~ msg_id ~ ':') or raw == (chat_id ~ ':' ~ msg_id) }}"
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: "{{ tracker_entity }}"
+                data:
+                  value: "{{ chat_id }}:{{ msg_id }}:menu:{{ as_timestamp(now()) | int }}"
           - action: telegram_bot.answer_callback_query
             data:
               callback_query_id: "{{ cb_id }}"
@@ -326,7 +416,9 @@ actions:
                     {% for s in sessions %}
                       {% set zd = zmap.by_id.get(s.zone_id, {}) %}
                       {% set lbl = (' · ' ~ s.label) if s.label else '' %}
-                      {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · Remaining: ~' ~ s.time_remaining_hours ~ 'h\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' '))] %}
+                      {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
+                      {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt) %}
+                      {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · ' ~ rem_txt ~ '\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' '))] %}
                     {% endfor %}
                     {% set ns.lines = ns.lines + ['\nUpdated: ' ~ now().strftime('%H:%M:%S')] %}
                     {{ ns.lines | join('\n') }}
@@ -357,6 +449,14 @@ actions:
                   parse_mode: plain_text
                   message: "{{ status_text }}"
                   inline_keyboard: "{{ kb }}"
+              - if:
+                  - "{{ tracker_valid }}"
+                then:
+                  - action: input_text.set_value
+                    target:
+                      entity_id: "{{ tracker_entity }}"
+                    data:
+                      value: "{{ chat_id }}:{{ msg_id }}:live:{{ as_timestamp(now()) | int }}"
             else:
               - action: telegram_bot.edit_message
                 continue_on_error: true
@@ -370,6 +470,14 @@ actions:
                         - "/airdry_pick_z1"
                       - - "{{ z2 }}"
                         - "/airdry_pick_z2"
+              - if:
+                  - "{{ tracker_valid }}"
+                then:
+                  - action: input_text.set_value
+                    target:
+                      entity_id: "{{ tracker_entity }}"
+                    data:
+                      value: ""
 
       - conditions:
           - condition: trigger
@@ -381,6 +489,15 @@ actions:
               msg_id: "{{ trigger.event.data.message.message_id }}"
               chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
               sid: "{{ trigger.event.data.data | replace('/airdry_ask_', '') }}"
+          - if:
+              - "{{ tracker_valid }}"
+              - "{% set raw = states(tracker_entity) %}{{ raw.startswith(chat_id ~ ':' ~ msg_id ~ ':') or raw == (chat_id ~ ':' ~ msg_id) }}"
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: "{{ tracker_entity }}"
+                data:
+                  value: "{{ chat_id }}:{{ msg_id }}:menu:{{ as_timestamp(now()) | int }}"
           - action: telegram_bot.answer_callback_query
             data:
               callback_query_id: "{{ cb_id }}"
@@ -442,6 +559,23 @@ actions:
               parse_mode: plain_text
               message: "{{ done_msg }}"
               inline_keyboard: "{{ kb }}"
+          - if:
+              - "{{ tracker_valid }}"
+            then:
+              - if:
+                  - "{{ has_more }}"
+                then:
+                  - action: input_text.set_value
+                    target:
+                      entity_id: "{{ tracker_entity }}"
+                    data:
+                      value: "{{ chat_id }}:{{ msg_id }}:menu:{{ as_timestamp(now()) | int }}"
+                else:
+                  - action: input_text.set_value
+                    target:
+                      entity_id: "{{ tracker_entity }}"
+                    data:
+                      value: ""
 
       - conditions:
           - condition: trigger
@@ -452,6 +586,15 @@ actions:
               cb_id: "{{ trigger.event.data.id }}"
               msg_id: "{{ trigger.event.data.message.message_id }}"
               chat_id: "{{ trigger.event.data.message.chat.id | default(default_chat_id, true) | int }}"
+          - if:
+              - "{{ tracker_valid }}"
+              - "{% set raw = states(tracker_entity) %}{{ raw.startswith(chat_id ~ ':' ~ msg_id ~ ':') or raw == (chat_id ~ ':' ~ msg_id) }}"
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: "{{ tracker_entity }}"
+                data:
+                  value: ""
           - action: telegram_bot.answer_callback_query
             data:
               callback_query_id: "{{ cb_id }}"
@@ -481,6 +624,16 @@ actions:
               zone: "{{ zid }}"
               feedback: "none"
             response_variable: done
+          - action: airdry.evaluate
+            response_variable: eval_after
+          - if:
+              - "{{ tracker_valid and (eval_after.active_sessions_count | default(0)) | int == 0 }}"
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: "{{ tracker_entity }}"
+                data:
+                  value: ""
           - action: telegram_bot.answer_callback_query
             data:
               callback_query_id: "{{ cb_id }}"
@@ -496,19 +649,182 @@ actions:
 
       - conditions:
           - condition: trigger
-            id: estimated_dry
-          - "{{ send_dry_alert and trigger.platform == 'event' }}"
+            id: live_tick
+          - "{{ tracker_valid }}"
         sequence:
-          - action: telegram_bot.send_message
-            data:
-              chat_id: "{{ default_chat_id | int }}"
-              parse_mode: plain_text
-              message: "✅ Estimated drying complete in {{ trigger.event.data.zone_name }}."
-              inline_keyboard:
-                - - - "✅ Mark dry"
-                    - "/airdry_ask_{{ trigger.event.data.session_id }}"
-                  - - "🔄 Refresh"
-                    - "/airdry_ref"
+          - variables:
+              raw: "{{ states(tracker_entity) }}"
+              parts: "{{ raw.split(':') }}"
+          - if:
+              - "{{ parts | length >= 2 and parts[0] | is_number and parts[1] | is_number }}"
+            then:
+              - variables:
+                  chat_id: "{{ parts[0] | int }}"
+                  msg_id: "{{ parts[1] | int }}"
+              - action: airdry.evaluate
+                response_variable: eval_data
+              - variables:
+                  sessions: "{{ eval_data.sessions | default([], true) }}"
+              - if:
+                  - "{{ sessions | length > 0 }}"
+                then:
+                  - variables:
+                      status_text: >-
+                        {% set ns = namespace(lines=['🧺 AirDry — ' ~ (sessions | length) ~ ' active load(s)']) %}
+                        {% set zmap = namespace(by_id={}) %}
+                        {% for z in eval_data.zones | default([], true) %}
+                          {% set zmap.by_id = dict(zmap.by_id, **{z.zone_id: z}) %}
+                        {% endfor %}
+                        {% for s in sessions %}
+                          {% set zd = zmap.by_id.get(s.zone_id, {}) %}
+                          {% set lbl = (' · ' ~ s.label) if s.label else '' %}
+                          {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
+                          {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt) %}
+                          {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · ' ~ rem_txt ~ '\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' '))] %}
+                        {% endfor %}
+                        {% set ns.lines = ns.lines + ['\nUpdated: ' ~ now().strftime('%H:%M:%S')] %}
+                        {{ ns.lines | join('\n') }}
+                      kb: >-
+                        {% set ns = namespace(rows=[]) %}
+                        {% for s in sessions[:4] %}
+                          {% set other_key = 'z2' if s.zone_name | lower == z1 | lower else 'z1' %}
+                          {% set ns.rows = ns.rows + [[['↪️ Move #' ~ loop.index, '/airdry_mv_' ~ other_key ~ '_' ~ s.session_id], ['✅ Dry #' ~ loop.index, '/airdry_ask_' ~ s.session_id]]] %}
+                        {% endfor %}
+                        {% set rec_ns = namespace(found=false, zid='', rtype='') %}
+                        {% for z in eval_data.zones | default([], true) %}
+                          {% if not rec_ns.found and z.session_active and (z.recommended_actions | default([], true) | length > 0) %}
+                            {% set rec_ns.found = true %}
+                            {% set rec_ns.zid = z.zone_id %}
+                            {% set rec_ns.rtype = z.recommended_actions[0].action_type %}
+                          {% endif %}
+                        {% endfor %}
+                        {% if rec_ns.found %}
+                          {% set ns.rows = ns.rows + [[['⚡ Apply: ' ~ (rec_ns.rtype | replace('_', ' ')), '/airdry_apply_' ~ rec_ns.zid]]] %}
+                        {% endif %}
+                        {% set ns.rows = ns.rows + [[['➕ Add load', '/airdry_add'], ['🔄 Refresh', '/airdry_ref']]] %}
+                        {{ ns.rows }}
+                  - action: telegram_bot.edit_message
+                    continue_on_error: true
+                    data:
+                      chat_id: "{{ chat_id }}"
+                      message_id: "{{ msg_id }}"
+                      parse_mode: plain_text
+                      message: "{{ status_text }}"
+                      inline_keyboard: "{{ kb }}"
+                  - action: input_text.set_value
+                    target:
+                      entity_id: "{{ tracker_entity }}"
+                    data:
+                      value: "{{ chat_id }}:{{ msg_id }}:live:{{ as_timestamp(now()) | int }}"
+                else:
+                  - action: telegram_bot.edit_message
+                    continue_on_error: true
+                    data:
+                      chat_id: "{{ chat_id }}"
+                      message_id: "{{ msg_id }}"
+                      parse_mode: plain_text
+                      message: "✅ All laundry loads have been collected."
+                      inline_keyboard: []
+                  - action: input_text.set_value
+                    target:
+                      entity_id: "{{ tracker_entity }}"
+                    data:
+                      value: ""
+
+      - conditions:
+          - condition: trigger
+            id: estimated_dry
+          - "{{ trigger.platform == 'event' }}"
+        sequence:
+          - if:
+              - "{{ send_dry_alert }}"
+            then:
+              - action: telegram_bot.send_message
+                data:
+                  chat_id: "{{ default_chat_id | int }}"
+                  parse_mode: plain_text
+                  message: "✅ Estimated drying complete in {{ trigger.event.data.zone_name }}."
+                  inline_keyboard:
+                    - - - "✅ Mark dry"
+                        - "/airdry_ask_{{ trigger.event.data.session_id }}"
+                      - - "🔄 Refresh"
+                        - "/airdry_ref"
+          - if:
+              - "{{ tracker_valid }}"
+            then:
+              - variables:
+                  raw: "{{ states(tracker_entity) }}"
+                  parts: "{{ raw.split(':') }}"
+                  mode: "{{ parts[2] if parts | length >= 3 else 'live' }}"
+                  ts: "{{ parts[3] | int(0) if parts | length >= 4 else 0 }}"
+                  age: "{{ as_timestamp(now()) - ts }}"
+              - if:
+                  - "{{ parts | length >= 2 and parts[0] | is_number and parts[1] | is_number and (mode != 'menu' or age >= 300) }}"
+                then:
+                  - variables:
+                      chat_id: "{{ parts[0] | int }}"
+                      msg_id: "{{ parts[1] | int }}"
+                  - action: airdry.evaluate
+                    response_variable: eval_data
+                  - variables:
+                      sessions: "{{ eval_data.sessions | default([], true) }}"
+                  - if:
+                      - "{{ sessions | length > 0 }}"
+                    then:
+                      - variables:
+                          status_text: >-
+                            {% set ns = namespace(lines=['🧺 AirDry — ' ~ (sessions | length) ~ ' active load(s)']) %}
+                            {% set zmap = namespace(by_id={}) %}
+                            {% for z in eval_data.zones | default([], true) %}
+                              {% set zmap.by_id = dict(zmap.by_id, **{z.zone_id: z}) %}
+                            {% endfor %}
+                            {% for s in sessions %}
+                              {% set zd = zmap.by_id.get(s.zone_id, {}) %}
+                              {% set lbl = (' · ' ~ s.label) if s.label else '' %}
+                              {% set ready_txt = (' (ready ~' ~ as_local(as_datetime(s.estimated_ready)).strftime('%H:%M') ~ ')') if s.estimated_ready else '' %}
+                              {% set rem_txt = 'Ready to check!' if (s.progress_pct | float(0) >= 100) else ('Remaining: ~' ~ s.time_remaining_hours ~ 'h' ~ ready_txt) %}
+                              {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · ' ~ rem_txt ~ '\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' '))] %}
+                            {% endfor %}
+                            {% set ns.lines = ns.lines + ['\nUpdated: ' ~ now().strftime('%H:%M:%S')] %}
+                            {{ ns.lines | join('\n') }}
+                          kb: >-
+                            {% set ns = namespace(rows=[]) %}
+                            {% for s in sessions[:4] %}
+                              {% set other_key = 'z2' if s.zone_name | lower == z1 | lower else 'z1' %}
+                              {% set ns.rows = ns.rows + [[['↪️ Move #' ~ loop.index, '/airdry_mv_' ~ other_key ~ '_' ~ s.session_id], ['✅ Dry #' ~ loop.index, '/airdry_ask_' ~ s.session_id]]] %}
+                            {% endfor %}
+                            {% set rec_ns = namespace(found=false, zid='', rtype='') %}
+                            {% for z in eval_data.zones | default([], true) %}
+                              {% if not rec_ns.found and z.session_active and (z.recommended_actions | default([], true) | length > 0) %}
+                                {% set rec_ns.found = true %}
+                                {% set rec_ns.zid = z.zone_id %}
+                                {% set rec_ns.rtype = z.recommended_actions[0].action_type %}
+                              {% endif %}
+                            {% endfor %}
+                            {% if rec_ns.found %}
+                              {% set ns.rows = ns.rows + [[['⚡ Apply: ' ~ (rec_ns.rtype | replace('_', ' ')), '/airdry_apply_' ~ rec_ns.zid]]] %}
+                            {% endif %}
+                            {% set ns.rows = ns.rows + [[['➕ Add load', '/airdry_add'], ['🔄 Refresh', '/airdry_ref']]] %}
+                            {{ ns.rows }}
+                      - action: telegram_bot.edit_message
+                        continue_on_error: true
+                        data:
+                          chat_id: "{{ chat_id }}"
+                          message_id: "{{ msg_id }}"
+                          parse_mode: plain_text
+                          message: "{{ status_text }}"
+                          inline_keyboard: "{{ kb }}"
+                      - action: input_text.set_value
+                        target:
+                          entity_id: "{{ tracker_entity }}"
+                        data:
+                          value: "{{ chat_id }}:{{ msg_id }}:live:{{ as_timestamp(now()) | int }}"
+                    else:
+                      - action: input_text.set_value
+                        target:
+                          entity_id: "{{ tracker_entity }}"
+                        data:
+                          value: ""
 
       - conditions:
           - condition: trigger

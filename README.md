@@ -107,7 +107,7 @@ After creating the hub, click **Add drying zone** to add any number of zones:
 Import from `blueprints/automation/airdry/` (or via GitHub URL once published):
 
 - **Mobile App Drying Flow:** `blueprints/automation/airdry/mobile_app_drying_flow.yaml`
-- **Telegram Interactive Drying Flow:** `blueprints/automation/airdry/telegram_drying_flow.yaml`
+- **Telegram Interactive Drying Flow:** `blueprints/automation/airdry/telegram_drying_flow.yaml` (supports optional silent live updates to the active status message via an `input_text` helper).
 
 ---
 
