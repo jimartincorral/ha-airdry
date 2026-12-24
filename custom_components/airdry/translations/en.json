@@ -13,7 +13,11 @@
           "heating_schedule_entity": "Central heating schedule or binary sensor"
         },
         "data_description": {
-          "weather_entity": "Choose one with hourly forecasts. With daily forecasts only, AirDry can't warn you about rain."
+          "weather_entity": "Choose one with hourly forecasts. With daily forecasts only, AirDry can't warn you about rain.",
+          "fallback_weather_entity": "Used when the primary one is unavailable or has no hourly forecast.",
+          "outdoor_temp_sensor": "Used instead of the weather provider's temperature. Keep it out of direct sunlight.",
+          "outdoor_humidity_sensor": "Used instead of the weather provider's humidity. Needed for outdoor zones if your weather provider doesn't report it.",
+          "heating_schedule_entity": "Must be on while the central heating can run. AirDry then won't suggest raising radiators at other times."
         }
       },
       "reconfigure": {
@@ -27,7 +31,11 @@
           "heating_schedule_entity": "Central heating schedule or binary sensor"
         },
         "data_description": {
-          "weather_entity": "Choose one with hourly forecasts. With daily forecasts only, AirDry can't warn you about rain."
+          "weather_entity": "Choose one with hourly forecasts. With daily forecasts only, AirDry can't warn you about rain.",
+          "fallback_weather_entity": "Used when the primary one is unavailable or has no hourly forecast.",
+          "outdoor_temp_sensor": "Used instead of the weather provider's temperature. Keep it out of direct sunlight.",
+          "outdoor_humidity_sensor": "Used instead of the weather provider's humidity. Needed for outdoor zones if your weather provider doesn't report it.",
+          "heating_schedule_entity": "Must be on while the central heating can run. AirDry then won't suggest raising radiators at other times."
         }
       }
     },
@@ -47,6 +55,14 @@
           "wind_gust_threshold": "Strong wind gust alert threshold",
           "mold_rh_threshold": "Indoor mold risk humidity threshold",
           "auto_calibration": "Automatic calibration from finish feedback"
+        },
+        "data_description": {
+          "default_load_type": "Used in each zone until you choose another type there.",
+          "update_interval": "AirDry also updates shortly after a sensor changes.",
+          "rain_prob_threshold": "AirDry expects rain in hours that reach this probability. Lower it to get more rain warnings.",
+          "wind_gust_threshold": "AirDry tells you to secure the laundry from this wind speed.",
+          "mold_rh_threshold": "AirDry warns you about mold in indoor zones from this humidity.",
+          "auto_calibration": "Adjusts each zone's estimates when you say how dry a load was."
         }
       }
     }
@@ -65,13 +81,16 @@
             "name": "Zone name",
             "zone_type": "Zone type",
             "area_id": "Home Assistant area"
+          },
+          "data_description": {
+            "name": "What you call this place, for example Terrace.",
+            "zone_type": "Choose covered if rain can't reach the laundry.",
+            "area_id": "The area for the zone's device."
           }
         },
         "indoor": {
           "title": "Configure indoor drying zone",
           "data": {
-            "name": "Zone name",
-            "area_id": "Home Assistant area",
             "temp_sensor": "Temperature sensor",
             "humidity_sensor": "Humidity sensor",
             "window_sensors": "Window or door sensors",
@@ -81,18 +100,34 @@
             "dehumidifier_entity": "Dehumidifier",
             "has_manual_boost": "Has non-integrated AC or fan (creates manual boost switch)",
             "calibration_factor": "Manual speed calibration factor (0.5–2.0)"
+          },
+          "data_description": {
+            "temp_sensor": "In the room where the laundry hangs.",
+            "humidity_sensor": "In the room where the laundry hangs.",
+            "window_sensors": "Lets AirDry tell you when to open or close the window.",
+            "ac_entity": "AirDry suggests drying or heating with it when that helps, if it has that mode.",
+            "heater_entities": "AirDry suggests raising them when the room is cold, and turning them off when a window is open.",
+            "fan_entities": "AirDry suggests turning them on when the air is too humid to dry laundry quickly.",
+            "dehumidifier_entity": "AirDry suggests turning it on when the room is humid.",
+            "has_manual_boost": "For devices that you control by hand. You get a switch to tell AirDry when you use them.",
+            "calibration_factor": "Above 1 if laundry dries faster here than AirDry estimates, below 1 if it dries slower. AirDry also learns from your feedback, so you can leave it at 1."
           }
         },
         "outdoor": {
           "title": "Configure outdoor drying zone",
           "data": {
-            "name": "Zone name",
-            "area_id": "Home Assistant area",
             "temp_sensor": "Local temperature sensor (optional)",
             "humidity_sensor": "Local humidity sensor (optional)",
             "wind_exposure": "Wind exposure",
             "sun_exposure": "Sun exposure",
             "calibration_factor": "Manual speed calibration factor (0.5–2.0)"
+          },
+          "data_description": {
+            "temp_sensor": "Near the laundry, out of direct sunlight. Without it, AirDry uses the hub's sensor or the weather provider.",
+            "humidity_sensor": "Near the laundry. Without it, AirDry uses the hub's sensor or the weather provider.",
+            "wind_exposure": "How much wind reaches the laundry. Walls and nearby buildings shelter it.",
+            "sun_exposure": "How much sun reaches the laundry during the day.",
+            "calibration_factor": "Above 1 if laundry dries faster here than AirDry estimates, below 1 if it dries slower. AirDry also learns from your feedback, so you can leave it at 1."
           }
         },
         "reconfigure": {
@@ -111,6 +146,21 @@
             "wind_exposure": "Wind exposure",
             "sun_exposure": "Sun exposure",
             "calibration_factor": "Manual speed calibration factor (0.5–2.0)"
+          },
+          "data_description": {
+            "name": "What you call this place, for example Terrace.",
+            "area_id": "The area for the zone's device.",
+            "temp_sensor": "Where the laundry hangs. If an outdoor zone has none, AirDry uses the hub's sensor or the weather provider.",
+            "humidity_sensor": "Where the laundry hangs. If an outdoor zone has none, AirDry uses the hub's sensor or the weather provider.",
+            "window_sensors": "Lets AirDry tell you when to open or close the window.",
+            "ac_entity": "AirDry suggests drying or heating with it when that helps, if it has that mode.",
+            "heater_entities": "AirDry suggests raising them when the room is cold, and turning them off when a window is open.",
+            "fan_entities": "AirDry suggests turning them on when the air is too humid to dry laundry quickly.",
+            "dehumidifier_entity": "AirDry suggests turning it on when the room is humid.",
+            "has_manual_boost": "For devices that you control by hand. You get a switch to tell AirDry when you use them.",
+            "wind_exposure": "How much wind reaches the laundry. Walls and nearby buildings shelter it.",
+            "sun_exposure": "How much sun reaches the laundry during the day.",
+            "calibration_factor": "Above 1 if laundry dries faster here than AirDry estimates, below 1 if it dries slower. AirDry also learns from your feedback, so you can leave it at 1."
           }
         }
       },
