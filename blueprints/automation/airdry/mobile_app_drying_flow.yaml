@@ -180,7 +180,7 @@ actions:
               - variables:
                   rec: "{{ (started.recommended_actions | default([], true) | map(attribute='action_type') | list + [''])[0] }}"
                   btns: >-
-                    {{ ([{'action': 'AIRDRY::APPLY::' ~ started.zone_id ~ '::' ~ rec ~ '::' ~ this.entity_id, 'title': '⚡ Apply tip'}] if rec else [])
+                    {{ ([{'action': 'AIRDRY::APPLY::' ~ started.zone_id ~ '::' ~ rec ~ '::' ~ this.entity_id, 'title': '⚡ Apply: ' ~ (rec | replace('_', ' '))}] if rec else [])
                        + [{'action': 'AIRDRY::DONE::' ~ started.session.session_id ~ '::' ~ this.entity_id, 'title': '✅ Mark dry'}] }}
               - action: "{{ notify_target }}"
                 data:

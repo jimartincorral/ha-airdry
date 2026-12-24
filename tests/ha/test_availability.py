@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from freezegun.api import FrozenDateTimeFactory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from pytest_homeassistant_custom_component.common import async_capture_events
 
 from .common import FakeWeather, advance, set_room, setup_hub, zone, zone_data
@@ -134,3 +136,28 @@ async def test_indoor_zone_without_sensor_gives_no_advice(
     assert hass.states.get("sensor.laundry_primary_advice").state == "unavailable"
     assert hass.states.get("binary_sensor.laundry_mold_risk").state == "unavailable"
     assert not changed
+
+
+async def test_no_forecast_requests_without_weather_entity(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory
+) -> None:
+    """Home Assistant logs a warning for every request to an entity that isn't there."""
+    requests: list[ServiceCall] = []
+
+    async def _forecast(call: ServiceCall) -> dict[str, Any]:
+        requests.append(call)
+        return await weather.async_handle_forecast(call)
+
+    hass.services.async_register(
+        "weather", "get_forecasts", _forecast, supports_response=SupportsResponse.ONLY
+    )
+    hass.states.async_remove(weather.entity_id)
+    entry = await setup_hub(hass, zone("Terrace", "outdoor"))
+    weather.set_state("unavailable")
+    await advance(hass, freezer, entry, 10)
+    assert not requests
+
+    weather.set_state("cloudy")
+    await advance(hass, freezer, entry, 10)
+    assert requests
+    assert zone_data(entry, "Terrace").available
