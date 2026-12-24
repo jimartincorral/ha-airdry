@@ -109,10 +109,14 @@ def evaluate_indoor_advice(
     dehumidifier_entity: str | None = None,
     has_ac: bool = False,
     ac_entity: str | None = None,
+    ac_can_dry: bool = True,
+    ac_can_heat: bool = True,
     has_fan: bool = False,
     fan_entity: str | None = None,
     has_heater: bool = False,
     heater_entity: str | None = None,
+    heater_can_heat: bool = True,
+    heater_can_turn_off: bool = True,
     has_manual_boost: bool = False,
     manual_boost_entity: str | None = None,
     has_heating_schedule: bool = False,
@@ -148,7 +152,7 @@ def evaluate_indoor_advice(
                 items.append(AdviceItem(ADVICE_VENTILATE_BRIEFLY, sev, params))
         elif outdoor_temp_c < 13.0 and cond.heater_active and cond.heating_schedule_on:
             items.append(AdviceItem(ADVICE_TURN_OFF_HEATING_WINDOW, SEVERITY_WARNING, params))
-            if heater_entity:
+            if heater_entity and heater_can_turn_off:
                 actions.append(
                     RecommendedAction(
                         action_type=ACTION_HEATING_OFF,
@@ -220,8 +224,8 @@ def evaluate_indoor_advice(
                 )
             )
 
-    if has_ac and cond.ac_mode == "off":
-        if room_psy.temp_c >= 21.0 and room_psy.rh_pct >= 60.0:
+    if has_ac and (ac_can_dry or ac_can_heat) and cond.ac_mode == "off":
+        if ac_can_dry and room_psy.temp_c >= 21.0 and room_psy.rh_pct >= 60.0:
             items.append(
                 AdviceItem(
                     ADVICE_TURN_ON_AC_DRY,
@@ -237,7 +241,11 @@ def evaluate_indoor_advice(
                         reason_code=ADVICE_TURN_ON_AC_DRY,
                     )
                 )
-        elif room_psy.temp_c < 20.0 and not (has_heating_schedule and cond.heating_schedule_on):
+        elif (
+            ac_can_heat
+            and room_psy.temp_c < 20.0
+            and not (has_heating_schedule and cond.heating_schedule_on)
+        ):
             items.append(
                 AdviceItem(
                     ADVICE_TURN_ON_AC_HEAT,
@@ -302,7 +310,7 @@ def evaluate_indoor_advice(
                         {"target_temp": DEFAULT_TARGET_HEATING_TEMP},
                     )
                 )
-                if heater_entity:
+                if heater_entity and heater_can_heat:
                     actions.append(
                         RecommendedAction(
                             action_type=ACTION_HEATING_UP,

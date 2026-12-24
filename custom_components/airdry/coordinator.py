@@ -12,6 +12,7 @@ from time import monotonic
 from typing import Any
 from uuid import uuid4
 
+from homeassistant.components.climate import HVACMode
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, HomeAssistant, callback
@@ -29,12 +30,6 @@ from .advisor import (
     evaluate_outdoor_advice,
 )
 from .const import (
-    ACTION_AC_DRY,
-    ACTION_AC_HEAT,
-    ACTION_DEHUMIDIFIER_ON,
-    ACTION_FAN_ON,
-    ACTION_HEATING_OFF,
-    ACTION_HEATING_UP,
     ACTION_MANUAL_BOOST_ON,
     CONF_AC_ENTITY,
     CONF_AREA_ID,
@@ -66,7 +61,6 @@ from .const import (
     DEFAULT_CALIBRATION_FACTOR,
     DEFAULT_MOLD_RH_THRESHOLD,
     DEFAULT_RAIN_PROB_THRESHOLD,
-    DEFAULT_TARGET_HEATING_TEMP,
     DEFAULT_UPDATE_INTERVAL,
     DEFAULT_WIND_GUST_THRESHOLD,
     DOMAIN,
@@ -102,6 +96,7 @@ from .const import (
     ZONE_TYPE_INDOOR,
     ZONE_TYPE_OUTDOOR,
 )
+from .devices import async_run_action, first_available, heating_mode, supports_mode
 from .errors import action_error, input_error
 from .issues import async_check_entities, async_check_weather
 from .physics import (
@@ -134,7 +129,7 @@ from .physics import (
     upcoming_forecast,
 )
 from .storage import AirDryStore
-from .units import celsius_to_climate, climate_to_celsius, sensor_value, weather_value
+from .units import climate_to_celsius, sensor_value, weather_value
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -334,24 +329,6 @@ def unknown_zone_error(hass: HomeAssistant, zone_ref: str) -> ServiceValidationE
 
 def _manual_calibration(sub: ConfigSubentry) -> float:
     return float(sub.data.get(CONF_CALIBRATION_FACTOR, DEFAULT_CALIBRATION_FACTOR))
-
-
-def _with_boost(conditions: IndoorConditions, sub: ConfigSubentry) -> IndoorConditions | None:
-    """Return the conditions with the zone's best device on, or None if there's nothing to add."""
-    if (
-        conditions.manual_boost_active
-        or conditions.fan_active
-        or conditions.ac_mode != "off"
-        or conditions.dehumidifier_active
-    ):
-        return None
-    if sub.data.get(CONF_DEHUMIDIFIER_ENTITY):
-        return replace(conditions, dehumidifier_active=True)
-    if sub.data.get(CONF_AC_ENTITY):
-        return replace(conditions, ac_mode="dry" if conditions.temp_c >= 20.0 else "heat")
-    if sub.data.get(CONF_HAS_MANUAL_BOOST) or sub.data.get(CONF_FAN_ENTITIES):
-        return replace(conditions, manual_boost_active=True)
-    return None
 
 
 def _load_data(
@@ -1090,7 +1067,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
         boost_schedule: list[ScheduleSlot] | None = None
         normal_boost_hours: float | None = None
-        boosted = _with_boost(conditions, sub) if available else None
+        boosted = self._with_boost(conditions, sub) if available else None
         if boosted is not None:
             boost_schedule = self._indoor_schedule(update, spec, boosted)
             normal_boost_hours = round(
@@ -1308,6 +1285,27 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         )
         return conditions, available
 
+    def _with_boost(
+        self, conditions: IndoorConditions, sub: ConfigSubentry
+    ) -> IndoorConditions | None:
+        """Return the conditions with the zone's best device on, or None if there's nothing to add."""
+        if (
+            conditions.manual_boost_active
+            or conditions.fan_active
+            or conditions.ac_mode != "off"
+            or conditions.dehumidifier_active
+        ):
+            return None
+        if sub.data.get(CONF_DEHUMIDIFIER_ENTITY):
+            return replace(conditions, dehumidifier_active=True)
+        if ac := sub.data.get(CONF_AC_ENTITY):
+            mode = HVACMode.DRY if conditions.temp_c >= 20.0 else HVACMode.HEAT
+            if supports_mode(self.hass, ac, mode):
+                return replace(conditions, ac_mode=mode.value)
+        if sub.data.get(CONF_HAS_MANUAL_BOOST) or sub.data.get(CONF_FAN_ENTITIES):
+            return replace(conditions, manual_boost_active=True)
+        return None
+
     def _heater_targets(self, sub: ConfigSubentry) -> list[tuple[str, float | None]]:
         """Return (mode, target temperature) of each heater that is available."""
         states = [
@@ -1338,6 +1336,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         ac = sub.data.get(CONF_AC_ENTITY)
         fans = sub.data.get(CONF_FAN_ENTITIES) or []
         heaters = sub.data.get(CONF_HEATER_ENTITIES) or []
+        # Advice for a device that can't be controlled right now has no action
+        heater = first_available(self.hass, heaters)
         return evaluate_indoor_advice(
             conditions,
             psychrometrics,
@@ -1346,13 +1346,17 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             ),
             outdoor_is_raining=update.outdoor.is_raining,
             has_dehumidifier=bool(dehumidifier),
-            dehumidifier_entity=dehumidifier,
+            dehumidifier_entity=first_available(self.hass, [dehumidifier]),
             has_ac=bool(ac),
-            ac_entity=ac,
+            ac_entity=first_available(self.hass, [ac]),
+            ac_can_dry=supports_mode(self.hass, ac, HVACMode.DRY),
+            ac_can_heat=supports_mode(self.hass, ac, HVACMode.HEAT),
             has_fan=bool(fans),
-            fan_entity=fans[0] if fans else None,
+            fan_entity=first_available(self.hass, fans),
             has_heater=bool(heaters),
-            heater_entity=heaters[0] if heaters else None,
+            heater_entity=heater,
+            heater_can_heat=heating_mode(self.hass, heater) is not None,
+            heater_can_turn_off=supports_mode(self.hass, heater, HVACMode.OFF),
             has_manual_boost=bool(sub.data.get(CONF_HAS_MANUAL_BOOST)),
             manual_boost_entity=None,
             has_heating_schedule=bool(self.entry.data.get(CONF_HEATING_SCHEDULE_ENTITY)),
@@ -1882,71 +1886,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
         if chosen.action_type == ACTION_MANUAL_BOOST_ON:
             await self.async_set_manual_boost(resolved_id, True)
-        elif chosen.action_type == ACTION_AC_DRY and chosen.entity_id:
-            await self.hass.services.async_call(
-                "climate",
-                "set_hvac_mode",
-                {"entity_id": chosen.entity_id, "hvac_mode": "dry"},
-                blocking=True,
-            )
-        elif chosen.action_type == ACTION_AC_HEAT and chosen.entity_id:
-            await self.hass.services.async_call(
-                "climate",
-                "set_hvac_mode",
-                {"entity_id": chosen.entity_id, "hvac_mode": "heat"},
-                blocking=True,
-            )
-            if chosen.target_temp is not None:
-                await self.hass.services.async_call(
-                    "climate",
-                    "set_temperature",
-                    {
-                        "entity_id": chosen.entity_id,
-                        "temperature": celsius_to_climate(self.hass, chosen.target_temp),
-                    },
-                    blocking=True,
-                )
-        elif chosen.action_type == ACTION_HEATING_UP and chosen.entity_id:
-            await self.hass.services.async_call(
-                "climate",
-                "set_hvac_mode",
-                {"entity_id": chosen.entity_id, "hvac_mode": "heat"},
-                blocking=True,
-            )
-            await self.hass.services.async_call(
-                "climate",
-                "set_temperature",
-                {
-                    "entity_id": chosen.entity_id,
-                    "temperature": celsius_to_climate(
-                        self.hass, chosen.target_temp or DEFAULT_TARGET_HEATING_TEMP
-                    ),
-                },
-                blocking=True,
-            )
-        elif chosen.action_type == ACTION_HEATING_OFF and chosen.entity_id:
-            await self.hass.services.async_call(
-                "climate",
-                "set_hvac_mode",
-                {"entity_id": chosen.entity_id, "hvac_mode": "off"},
-                blocking=True,
-            )
-        elif chosen.action_type == ACTION_FAN_ON and chosen.entity_id:
-            await self.hass.services.async_call(
-                "fan",
-                "turn_on",
-                {"entity_id": chosen.entity_id},
-                blocking=True,
-            )
-        elif chosen.action_type == ACTION_DEHUMIDIFIER_ON and chosen.entity_id:
-            await self.hass.services.async_call(
-                "humidifier",
-                "turn_on",
-                {"entity_id": chosen.entity_id},
-                blocking=True,
-            )
         else:
-            raise action_error("unsupported_action", action=chosen.action_type)
+            await async_run_action(self.hass, chosen)
 
         await self.async_refresh()
         return {
