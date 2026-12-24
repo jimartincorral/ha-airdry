@@ -465,6 +465,10 @@
     }
   },
   "issues": {
+    "missing_entity": {
+      "title": "{entity} is missing",
+      "description": "AirDry uses `{entity}`, but it was deleted, renamed, or disabled. It's selected in: **{used_by}**.\n\nUntil this is fixed, estimates and advice can be less accurate or unavailable.\n\nTo fix this, enable the entity again, or reconfigure the hub or zone and choose another one."
+    },
     "no_hourly_forecast": {
       "title": "No hourly forecast for {hub}",
       "description": "The weather for AirDry's hub **{hub}** ({entities}) has no hourly forecast. Drying times outdoors assume that the current weather won't change, and there are no warnings about coming rain.\n\nTo fix this, reconfigure the hub and choose a weather provider with hourly forecasts, or add one as the fallback."

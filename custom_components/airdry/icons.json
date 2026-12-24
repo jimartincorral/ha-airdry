@@ -1,0 +1,25 @@
+{
+  "services": {
+    "start_drying": {
+      "service": "mdi:hanger"
+    },
+    "move_drying": {
+      "service": "mdi:swap-horizontal"
+    },
+    "finish_drying": {
+      "service": "mdi:check-circle-outline"
+    },
+    "update_load": {
+      "service": "mdi:pencil"
+    },
+    "evaluate": {
+      "service": "mdi:refresh"
+    },
+    "apply_recommended_action": {
+      "service": "mdi:lightbulb-on-outline"
+    },
+    "reset_calibration": {
+      "service": "mdi:restore"
+    }
+  }
+}
