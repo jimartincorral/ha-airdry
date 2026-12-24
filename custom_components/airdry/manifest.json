@@ -2,6 +2,7 @@
   "domain": "airdry",
   "name": "AirDry",
   "after_dependencies": ["sun", "weather"],
+  "categories": ["appliances_cleaning.laundry"],
   "codeowners": ["@jimartincorral"],
   "config_flow": true,
   "documentation": "https://github.com/jimartincorral/ha-airdry",
