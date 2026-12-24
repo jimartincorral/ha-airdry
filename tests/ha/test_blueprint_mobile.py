@@ -163,7 +163,8 @@ async def test_failures_are_reported(
     hass.states.async_set("fan.laundry", "on")
     await advance(hass, freezer, entry, 10)
     await settle(hass)
-    await phone.tap("⚡ Apply tip")
+    # The button names what it does, which isn't always the tip in the message
+    await phone.tap("⚡ Apply: fan on")
     assert phone.received[-1]["title"] == "⚠️ Tip not applied"
     assert "fan on" in phone.received[-1]["message"]
 

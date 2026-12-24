@@ -602,6 +602,11 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         self, weather_entity: str
     ) -> list[HourlyForecastPoint]:
         """Request a new forecast; return an empty list if there is none."""
+        # Home Assistant logs a warning for requests to entities that aren't there,
+        # which is usual while it starts
+        state = self.hass.states.get(weather_entity)
+        if state is None or state.state == STATE_UNAVAILABLE:
+            return []
         try:
             response = await self.hass.services.async_call(
                 "weather",
@@ -620,8 +625,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         if not isinstance(raw_list, list):
             return []
 
-        state = self.hass.states.get(weather_entity)
-        entity_attributes = state.attributes if state else {}
+        entity_attributes = state.attributes
 
         points: list[HourlyForecastPoint] = []
         for row in raw_list[:48]:
@@ -671,6 +675,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         ):
             return cached[1]
 
+        state = self.hass.states.get(schedule_entity)
+        if state is None or state.state == STATE_UNAVAILABLE:
+            return cached[1] if cached is not None else None
         try:
             response = await self.hass.services.async_call(
                 "schedule",
