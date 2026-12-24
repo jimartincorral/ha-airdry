@@ -117,3 +117,26 @@ async def test_load_rained_on_after_drying_is_announced_again(
     weather.set_state("cloudy")
     await advance_until_dry(hass, freezer, entry, "Terrace")
     assert len(dry) == 2
+
+
+async def test_empty_zone_is_not_told_to_bring_laundry_inside(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory
+) -> None:
+    entry = await setup_hub(hass, zone("Terrace", "outdoor"), zone("Porch", "outdoor_covered"))
+
+    def _codes(name: str) -> set[str]:
+        return {item.code for item in zone_data(entry, name).advice.items}
+
+    weather.rain_hours = {1, 2}
+    await advance(hass, freezer, entry, 20)
+    assert zone_data(entry, "Terrace").advice.primary_code == "avoid_rain"
+    weather.set_state("rainy")
+    await advance(hass, freezer, entry, 20)
+    assert zone_data(entry, "Terrace").advice.primary_code == "avoid_rain"
+    assert hass.states.get("binary_sensor.terrace_rain_risk").state == "on"
+    for name in ("Terrace", "Porch"):
+        assert not {code for code in _codes(name) if code.startswith("bring_inside")}
+
+    await entry.runtime_data.async_start_drying("Terrace")
+    assert zone_data(entry, "Terrace").advice.primary_code == "bring_inside_rain_now"
+    assert "avoid_rain" not in _codes("Terrace")

@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Any
 
 from freezegun.api import FrozenDateTimeFactory
+from homeassistant.components.weather import WeatherEntityFeature
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.setup import async_setup_component
@@ -35,12 +36,14 @@ class FakeWeather:
         self.units: dict[str, str] = {}
         self.rain_hours: set[int] = set()
         self.forecast_available = True
+        self.hourly = True
 
     def set_state(self, condition: str) -> None:
         """Publish the entity state with the current readings."""
-        attrs: dict[str, Any] = {}
+        feature = WeatherEntityFeature.FORECAST_HOURLY if self.hourly else 0
+        attrs: dict[str, Any] = {"supported_features": int(feature)}
         if condition != "unavailable":
-            attrs = {
+            attrs |= {
                 "temperature": self.temperature,
                 "wind_speed": self.wind_speed,
                 **self.units,

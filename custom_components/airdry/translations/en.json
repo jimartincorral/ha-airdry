@@ -11,6 +11,9 @@
           "outdoor_temp_sensor": "Outdoor temperature sensor",
           "outdoor_humidity_sensor": "Outdoor humidity sensor",
           "heating_schedule_entity": "Central heating schedule or binary sensor"
+        },
+        "data_description": {
+          "weather_entity": "Choose one with hourly forecasts. With daily forecasts only, AirDry can't warn you about rain."
         }
       },
       "reconfigure": {
@@ -22,6 +25,9 @@
           "outdoor_temp_sensor": "Outdoor temperature sensor",
           "outdoor_humidity_sensor": "Outdoor humidity sensor",
           "heating_schedule_entity": "Central heating schedule or binary sensor"
+        },
+        "data_description": {
+          "weather_entity": "Choose one with hourly forecasts. With daily forecasts only, AirDry can't warn you about rain."
         }
       }
     },
@@ -219,6 +225,7 @@
           "faster_outdoors": "Faster drying available outdoors",
           "bring_inside_rain_now": "Bring clothes inside (raining now)",
           "bring_inside_rain_soon": "Bring clothes inside (rain forecast)",
+          "avoid_rain": "Don't hang laundry here (rain)",
           "covered_rain_slow": "Rain nearby (slow drying under cover)",
           "secure_clothes_wind": "Secure clothes (strong wind gusts)",
           "bring_inside_sunset": "Move inside before nightfall if damp",
@@ -455,6 +462,12 @@
     },
     "unsupported_action": {
       "message": "Unsupported recommended action: {action}"
+    }
+  },
+  "issues": {
+    "no_hourly_forecast": {
+      "title": "No hourly forecast for {hub}",
+      "description": "The weather for AirDry's hub **{hub}** ({entities}) has no hourly forecast. Drying times outdoors assume that the current weather won't change, and there are no warnings about coming rain.\n\nTo fix this, reconfigure the hub and choose a weather provider with hourly forecasts, or add one as the fallback."
     }
   }
 }

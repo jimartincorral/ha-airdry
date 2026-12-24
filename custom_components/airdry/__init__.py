@@ -37,6 +37,7 @@ from .const import (
 )
 from .coordinator import AirDryCoordinator, select_best_zone
 from .errors import action_error, input_error
+from .issues import async_clear_issues
 from .storage import AirDryStore
 
 PLATFORMS: list[Platform] = [
@@ -340,9 +341,12 @@ async def _async_update_listener(hass: HomeAssistant, entry: AirDryConfigEntry) 
 
 async def async_unload_entry(hass: HomeAssistant, entry: AirDryConfigEntry) -> bool:
     """Unload an AirDry config entry."""
+    if entry.disabled_by:
+        async_clear_issues(hass, entry)
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: AirDryConfigEntry) -> None:
-    """Delete the loads and calibration stored for a deleted hub."""
+    """Delete the loads, calibration, and notices of a deleted hub."""
+    async_clear_issues(hass, entry)
     await AirDryStore(hass, entry.entry_id).async_remove()

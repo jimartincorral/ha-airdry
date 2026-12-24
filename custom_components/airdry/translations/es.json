@@ -11,6 +11,9 @@
           "outdoor_temp_sensor": "Sensor de temperatura exterior",
           "outdoor_humidity_sensor": "Sensor de humedad exterior",
           "heating_schedule_entity": "Horario o sensor binario de calefacción central"
+        },
+        "data_description": {
+          "weather_entity": "Elige una con previsión horaria. Si solo tiene previsión diaria, AirDry no puede avisarte de la lluvia."
         }
       },
       "reconfigure": {
@@ -22,6 +25,9 @@
           "outdoor_temp_sensor": "Sensor de temperatura exterior",
           "outdoor_humidity_sensor": "Sensor de humedad exterior",
           "heating_schedule_entity": "Horario o sensor binario de calefacción central"
+        },
+        "data_description": {
+          "weather_entity": "Elige una con previsión horaria. Si solo tiene previsión diaria, AirDry no puede avisarte de la lluvia."
         }
       }
     },
@@ -219,6 +225,7 @@
           "faster_outdoors": "Secado más rápido disponible fuera",
           "bring_inside_rain_now": "Mete la ropa (lloviendo ahora)",
           "bring_inside_rain_soon": "Mete la ropa (lluvia prevista)",
+          "avoid_rain": "No tiendas aquí (lluvia)",
           "covered_rain_slow": "Lluvia cerca (secado lento bajo techo)",
           "secure_clothes_wind": "Asegura las pinzas (rachas fuertes)",
           "bring_inside_sunset": "Pásala dentro antes de anochecer si sigue húmeda",
@@ -455,6 +462,12 @@
     },
     "unsupported_action": {
       "message": "Acción recomendada no compatible: {action}"
+    }
+  },
+  "issues": {
+    "no_hourly_forecast": {
+      "title": "{hub} no tiene previsión horaria",
+      "description": "El proveedor meteorológico del hub **{hub}** de AirDry ({entities}) no ofrece previsión horaria. Los tiempos de secado al aire libre suponen que el tiempo no va a cambiar, y no hay avisos de lluvia.\n\nPara solucionarlo, reconfigura el hub y elige un proveedor meteorológico con previsión horaria, o añade uno como respaldo."
     }
   }
 }

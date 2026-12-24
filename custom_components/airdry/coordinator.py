@@ -101,6 +101,7 @@ from .const import (
     ZONE_TYPE_OUTDOOR,
 )
 from .errors import action_error, input_error
+from .issues import async_check_weather
 from .physics import (
     TOTAL_EFFECTIVE_UNITS,
     HourlyForecastPoint,
@@ -928,6 +929,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         weather_id = self.entry.data.get(CONF_WEATHER_ENTITY)
         fallback_id = self.entry.data.get(CONF_FALLBACK_WEATHER_ENTITY)
         schedule_id = self.entry.data.get(CONF_HEATING_SCHEDULE_ENTITY)
+        async_check_weather(self.hass, self.entry)
         try:
             forecast = await self._async_fetch_hourly_forecast(weather_id, now)
             if not forecast and fallback_id:
@@ -1025,7 +1027,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             simulation, advice = max(results, key=lambda r: (r[1].rain_risk, r[0].hours))
         else:
             simulation = normal
-            advice = self._outdoor_advice(update, spec, conditions, psychrometrics, simulation)
+            advice = self._outdoor_advice(
+                update, spec, conditions, psychrometrics, simulation, has_load=False
+            )
         rain_soon = not conditions.is_raining and simulation.rain_expected
 
         return _OutdoorZone(
@@ -1207,6 +1211,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         conditions: OutdoorConditions,
         psychrometrics: Psychrometrics,
         simulation: OutdoorSimulationResult,
+        has_load: bool = True,
     ) -> AdviceResult:
         ready = ready_at(update.now, simulation.hours)
         return evaluate_outdoor_advice(
@@ -1219,6 +1224,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             ),
             finishes_after_sunset=update.next_sunset is not None
             and (ready is None or ready > update.next_sunset),
+            has_load=has_load,
         )
 
     def _indoor_schedule(
