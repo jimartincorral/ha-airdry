@@ -86,6 +86,15 @@ class TestRepositoryIntegrity(unittest.TestCase):
         self.assertIn("entry_type", subentry_cfg)
         self.assertIn("user", subentry_cfg["initiate_flow"])
 
+    def test_setup_fields_have_help_texts(self) -> None:
+        strings = json.loads((COMPONENT_DIR / "strings.json").read_text(encoding="utf-8"))
+        for flow in (strings["config"], strings["config_subentries"]["zone"], strings["options"]):
+            for name, step in flow["step"].items():
+                explained = set(step.get("data_description", {}))
+                # The name of the hub speaks for itself
+                missing = set(step.get("data", {})) - explained - {"name"}
+                self.assertEqual(missing, set(), name)
+
     def test_actions_have_translated_texts(self) -> None:
         """Every action, field, and choice in services.yaml needs a text."""
         strings = json.loads((COMPONENT_DIR / "strings.json").read_text(encoding="utf-8"))

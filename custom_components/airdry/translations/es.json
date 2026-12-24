@@ -13,7 +13,11 @@
           "heating_schedule_entity": "Horario o sensor binario de calefacción central"
         },
         "data_description": {
-          "weather_entity": "Elige una con previsión horaria. Si solo tiene previsión diaria, AirDry no puede avisarte de la lluvia."
+          "weather_entity": "Elige una con previsión horaria. Si solo tiene previsión diaria, AirDry no puede avisarte de la lluvia.",
+          "fallback_weather_entity": "Se usa cuando la principal no está disponible o no tiene previsión horaria.",
+          "outdoor_temp_sensor": "Se usa en lugar de la temperatura del proveedor meteorológico. Evita que le dé el sol directo.",
+          "outdoor_humidity_sensor": "Se usa en lugar de la humedad del proveedor meteorológico. Hace falta para las zonas exteriores si tu proveedor no la indica.",
+          "heating_schedule_entity": "Debe estar activo mientras la calefacción central pueda funcionar. Así AirDry no sugerirá subir los radiadores a otras horas."
         }
       },
       "reconfigure": {
@@ -27,7 +31,11 @@
           "heating_schedule_entity": "Horario o sensor binario de calefacción central"
         },
         "data_description": {
-          "weather_entity": "Elige una con previsión horaria. Si solo tiene previsión diaria, AirDry no puede avisarte de la lluvia."
+          "weather_entity": "Elige una con previsión horaria. Si solo tiene previsión diaria, AirDry no puede avisarte de la lluvia.",
+          "fallback_weather_entity": "Se usa cuando la principal no está disponible o no tiene previsión horaria.",
+          "outdoor_temp_sensor": "Se usa en lugar de la temperatura del proveedor meteorológico. Evita que le dé el sol directo.",
+          "outdoor_humidity_sensor": "Se usa en lugar de la humedad del proveedor meteorológico. Hace falta para las zonas exteriores si tu proveedor no la indica.",
+          "heating_schedule_entity": "Debe estar activo mientras la calefacción central pueda funcionar. Así AirDry no sugerirá subir los radiadores a otras horas."
         }
       }
     },
@@ -47,6 +55,14 @@
           "wind_gust_threshold": "Umbral de aviso de rachas de viento",
           "mold_rh_threshold": "Umbral de humedad para riesgo de moho",
           "auto_calibration": "Calibración automática según feedback al recoger"
+        },
+        "data_description": {
+          "default_load_type": "Se usa en cada zona hasta que elijas otro tipo en ella.",
+          "update_interval": "AirDry también se actualiza poco después de que cambie un sensor.",
+          "rain_prob_threshold": "AirDry cuenta con que lloverá a partir de esta probabilidad. Bájala para recibir más avisos de lluvia.",
+          "wind_gust_threshold": "AirDry te avisa de que sujetes la ropa a partir de esta velocidad del viento.",
+          "mold_rh_threshold": "AirDry te avisa del riesgo de moho en las zonas interiores a partir de esta humedad.",
+          "auto_calibration": "Ajusta las estimaciones de cada zona cuando dices cómo de seca estaba una carga."
         }
       }
     }
@@ -65,13 +81,16 @@
             "name": "Nombre de la zona",
             "zone_type": "Tipo de zona",
             "area_id": "Área de Home Assistant"
+          },
+          "data_description": {
+            "name": "Cómo llamas a este sitio, por ejemplo Terraza.",
+            "zone_type": "Elige cubierto si la lluvia no puede mojar la ropa.",
+            "area_id": "El área del dispositivo de la zona."
           }
         },
         "indoor": {
           "title": "Configurar zona interior",
           "data": {
-            "name": "Nombre de la zona",
-            "area_id": "Área de Home Assistant",
             "temp_sensor": "Sensor de temperatura",
             "humidity_sensor": "Sensor de humedad",
             "window_sensors": "Sensores de ventana o puerta",
@@ -81,18 +100,34 @@
             "dehumidifier_entity": "Deshumidificador",
             "has_manual_boost": "Tiene AC o ventilador no integrado (crea interruptor manual)",
             "calibration_factor": "Factor manual de calibración de velocidad (0.5–2.0)"
+          },
+          "data_description": {
+            "temp_sensor": "En la habitación donde tiendes la ropa.",
+            "humidity_sensor": "En la habitación donde tiendes la ropa.",
+            "window_sensors": "Permiten que AirDry te diga cuándo abrir o cerrar la ventana.",
+            "ac_entity": "AirDry sugiere deshumidificar o calentar con él cuando ayuda, si tiene ese modo.",
+            "heater_entities": "AirDry sugiere subirlos cuando la habitación está fría y apagarlos cuando hay una ventana abierta.",
+            "fan_entities": "AirDry sugiere encenderlos cuando el aire es demasiado húmedo para que la ropa se seque rápido.",
+            "dehumidifier_entity": "AirDry sugiere encenderlo cuando la habitación está húmeda.",
+            "has_manual_boost": "Para aparatos que controlas a mano. Tendrás un interruptor para indicar a AirDry cuándo los usas.",
+            "calibration_factor": "Más de 1 si aquí la ropa se seca antes de lo que estima AirDry, menos de 1 si tarda más. AirDry también aprende de tus respuestas, así que puedes dejarlo en 1."
           }
         },
         "outdoor": {
           "title": "Configurar zona exterior",
           "data": {
-            "name": "Nombre de la zona",
-            "area_id": "Área de Home Assistant",
             "temp_sensor": "Sensor de temperatura local (opcional)",
             "humidity_sensor": "Sensor de humedad local (opcional)",
             "wind_exposure": "Exposición al viento",
             "sun_exposure": "Exposición solar",
             "calibration_factor": "Factor manual de calibración de velocidad (0.5–2.0)"
+          },
+          "data_description": {
+            "temp_sensor": "Cerca de la ropa, sin sol directo. Si no hay, AirDry usa el sensor del hub o el proveedor meteorológico.",
+            "humidity_sensor": "Cerca de la ropa. Si no hay, AirDry usa el sensor del hub o el proveedor meteorológico.",
+            "wind_exposure": "Cuánto viento llega a la ropa. Las paredes y los edificios cercanos la protegen.",
+            "sun_exposure": "Cuánto sol le da a la ropa durante el día.",
+            "calibration_factor": "Más de 1 si aquí la ropa se seca antes de lo que estima AirDry, menos de 1 si tarda más. AirDry también aprende de tus respuestas, así que puedes dejarlo en 1."
           }
         },
         "reconfigure": {
@@ -111,6 +146,21 @@
             "wind_exposure": "Exposición al viento",
             "sun_exposure": "Exposición solar",
             "calibration_factor": "Factor manual de calibración de velocidad (0.5–2.0)"
+          },
+          "data_description": {
+            "name": "Cómo llamas a este sitio, por ejemplo Terraza.",
+            "area_id": "El área del dispositivo de la zona.",
+            "temp_sensor": "Donde tiendes la ropa. Si una zona exterior no tiene, AirDry usa el sensor del hub o el proveedor meteorológico.",
+            "humidity_sensor": "Donde tiendes la ropa. Si una zona exterior no tiene, AirDry usa el sensor del hub o el proveedor meteorológico.",
+            "window_sensors": "Permiten que AirDry te diga cuándo abrir o cerrar la ventana.",
+            "ac_entity": "AirDry sugiere deshumidificar o calentar con él cuando ayuda, si tiene ese modo.",
+            "heater_entities": "AirDry sugiere subirlos cuando la habitación está fría y apagarlos cuando hay una ventana abierta.",
+            "fan_entities": "AirDry sugiere encenderlos cuando el aire es demasiado húmedo para que la ropa se seque rápido.",
+            "dehumidifier_entity": "AirDry sugiere encenderlo cuando la habitación está húmeda.",
+            "has_manual_boost": "Para aparatos que controlas a mano. Tendrás un interruptor para indicar a AirDry cuándo los usas.",
+            "wind_exposure": "Cuánto viento llega a la ropa. Las paredes y los edificios cercanos la protegen.",
+            "sun_exposure": "Cuánto sol le da a la ropa durante el día.",
+            "calibration_factor": "Más de 1 si aquí la ropa se seca antes de lo que estima AirDry, menos de 1 si tarda más. AirDry también aprende de tus respuestas, así que puedes dejarlo en 1."
           }
         }
       },
