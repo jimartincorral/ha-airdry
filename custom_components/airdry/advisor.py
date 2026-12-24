@@ -13,6 +13,7 @@ from .const import (
     ACTION_HEATING_OFF,
     ACTION_HEATING_UP,
     ACTION_MANUAL_BOOST_ON,
+    ADVICE_AVOID_RAIN,
     ADVICE_BRING_INSIDE_RAIN_NOW,
     ADVICE_BRING_INSIDE_RAIN_SOON,
     ADVICE_BRING_INSIDE_SUNSET,
@@ -356,8 +357,13 @@ def evaluate_outdoor_advice(
     zone_type: str,
     wind_gust_threshold_kmh: float = DEFAULT_WIND_GUST_THRESHOLD,
     finishes_after_sunset: bool = False,
+    has_load: bool = True,
 ) -> AdviceResult:
-    """Evaluate structured advice for an outdoor or covered-outdoor zone."""
+    """Evaluate structured advice for an outdoor or covered-outdoor zone.
+
+    Without a load there is nothing to bring inside, so the advice is about
+    whether to hang one.
+    """
     items: list[AdviceItem] = []
     is_covered = zone_type == ZONE_TYPE_OUTDOOR_COVERED
     rain_soon = not cond.is_raining and sim.rain_expected
@@ -366,6 +372,8 @@ def evaluate_outdoor_advice(
     if cond.is_raining:
         if is_covered:
             items.append(AdviceItem(ADVICE_COVERED_RAIN_SLOW, SEVERITY_WARNING))
+        elif not has_load:
+            items.append(AdviceItem(ADVICE_AVOID_RAIN, SEVERITY_WARNING))
         else:
             items.append(AdviceItem(ADVICE_BRING_INSIDE_RAIN_NOW, SEVERITY_CRITICAL))
     elif rain_soon:
@@ -376,6 +384,8 @@ def evaluate_outdoor_advice(
         }
         if is_covered:
             items.append(AdviceItem(ADVICE_COVERED_RAIN_SLOW, SEVERITY_INFO, rain_params))
+        elif not has_load:
+            items.append(AdviceItem(ADVICE_AVOID_RAIN, SEVERITY_WARNING, rain_params))
         else:
             items.append(AdviceItem(ADVICE_BRING_INSIDE_RAIN_SOON, SEVERITY_WARNING, rain_params))
 
@@ -388,7 +398,7 @@ def evaluate_outdoor_advice(
             )
         )
 
-    if finishes_after_sunset or sim.hours > 12.0:
+    if has_load and (finishes_after_sunset or sim.hours > 12.0):
         items.append(
             AdviceItem(
                 ADVICE_BRING_INSIDE_SUNSET,
