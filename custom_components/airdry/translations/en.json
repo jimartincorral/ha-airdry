@@ -59,7 +59,7 @@
         "data_description": {
           "default_load_type": "Used in each zone until you choose another type there.",
           "update_interval": "AirDry also updates shortly after a sensor changes.",
-          "rain_prob_threshold": "AirDry counts on rain from this probability. Lower it to get more rain warnings.",
+          "rain_prob_threshold": "AirDry expects rain in hours that reach this probability. Lower it to get more rain warnings.",
           "wind_gust_threshold": "AirDry tells you to secure the laundry from this wind speed.",
           "mold_rh_threshold": "AirDry warns you about mold in indoor zones from this humidity.",
           "auto_calibration": "Adjusts each zone's estimates when you say how dry a load was."
