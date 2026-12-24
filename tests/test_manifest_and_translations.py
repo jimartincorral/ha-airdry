@@ -99,6 +99,11 @@ class TestRepositoryIntegrity(unittest.TestCase):
                     options = strings["selector"][select["translation_key"]]["options"]
                     self.assertEqual(set(select["options"]), set(options), field_name)
 
+    def test_actions_have_icons(self) -> None:
+        icons = json.loads((COMPONENT_DIR / "icons.json").read_text(encoding="utf-8"))
+        services = yaml.safe_load((COMPONENT_DIR / "services.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(set(services), set(icons["services"]))
+
     def test_errors_have_translated_texts(self) -> None:
         """The errors in the code and in the translations have to match."""
         used: dict[str, set[str]] = {}

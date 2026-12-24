@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from time import monotonic
@@ -103,7 +103,7 @@ from .const import (
     ZONE_TYPE_OUTDOOR,
 )
 from .errors import action_error, input_error
-from .issues import async_check_weather
+from .issues import async_check_entities, async_check_weather
 from .physics import (
     TOTAL_EFFECTIVE_UNITS,
     HourlyForecastPoint,
@@ -431,6 +431,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         self._forecast_cache: dict[str, tuple[datetime, list[HourlyForecastPoint]]] = {}
         self._schedule_cache: dict[str, tuple[datetime, WeeklyScheduleBlocks]] = {}
         self._force_forecast_refresh: bool = False
+        self._missing_since: dict[str, datetime] = {}
         self._last_passive_save: datetime | None = None
         self._update_lock = asyncio.Lock()
         # Per zone with readings: drying rate, and whether loads are getting wet
@@ -460,34 +461,40 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         samples = max(0, int(raw.get("samples", 0)))
         return factor, samples
 
-    def _tracked_entities(self) -> set[str]:
-        entities: set[str] = set()
-        for key in (
+    def _tracked_entities(self) -> dict[str, list[str]]:
+        """Return the entities AirDry reads or controls, and the names of what uses them."""
+        used_by: dict[str, list[str]] = {}
+
+        def _add(name: str, data: Mapping[str, Any], *keys: str) -> None:
+            for key in keys:
+                value = data.get(key) or []
+                for entity_id in [value] if isinstance(value, str) else value:
+                    names = used_by.setdefault(entity_id, [])
+                    if name not in names:
+                        names.append(name)
+
+        _add(
+            self.entry.title,
+            self.entry.data,
             CONF_WEATHER_ENTITY,
             CONF_FALLBACK_WEATHER_ENTITY,
             CONF_OUTDOOR_TEMP_SENSOR,
             CONF_OUTDOOR_HUMIDITY_SENSOR,
             CONF_HEATING_SCHEDULE_ENTITY,
-        ):
-            val = self.entry.data.get(key)
-            if val:
-                entities.add(str(val))
+        )
         for sub in self._zone_subentries():
-            data = sub.data
-            for single_key in (
+            _add(
+                sub.title,
+                sub.data,
                 CONF_TEMP_SENSOR,
                 CONF_HUMIDITY_SENSOR,
                 CONF_AC_ENTITY,
                 CONF_DEHUMIDIFIER_ENTITY,
-            ):
-                val = data.get(single_key)
-                if val:
-                    entities.add(str(val))
-            for list_key in (CONF_WINDOW_SENSORS, CONF_HEATER_ENTITIES, CONF_FAN_ENTITIES):
-                for ent in data.get(list_key) or []:
-                    if ent:
-                        entities.add(str(ent))
-        return entities
+                CONF_WINDOW_SENSORS,
+                CONF_HEATER_ENTITIES,
+                CONF_FAN_ENTITIES,
+            )
+        return used_by
 
     async def async_initialize(self) -> None:
         """Load persisted store data and attach state listeners."""
@@ -943,6 +950,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         fallback_id = self.entry.data.get(CONF_FALLBACK_WEATHER_ENTITY)
         schedule_id = self.entry.data.get(CONF_HEATING_SCHEDULE_ENTITY)
         async_check_weather(self.hass, self.entry)
+        async_check_entities(
+            self.hass, self.entry, self._tracked_entities(), self._missing_since, now
+        )
         try:
             forecast = await self._async_fetch_hourly_forecast(weather_id, now)
             if not forecast and fallback_id:

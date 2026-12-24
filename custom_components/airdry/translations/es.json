@@ -465,6 +465,10 @@
     }
   },
   "issues": {
+    "missing_entity": {
+      "title": "Falta {entity}",
+      "description": "AirDry usa `{entity}`, pero se ha eliminado, renombrado o desactivado. Está seleccionada en: **{used_by}**.\n\nHasta que se arregle, las estimaciones y los consejos pueden ser menos precisos o no estar disponibles.\n\nPara solucionarlo, vuelve a activar la entidad, o reconfigura el hub o la zona y elige otra."
+    },
     "no_hourly_forecast": {
       "title": "{hub} no tiene previsión horaria",
       "description": "El proveedor meteorológico del hub **{hub}** de AirDry ({entities}) no ofrece previsión horaria. Los tiempos de secado al aire libre suponen que el tiempo no va a cambiar, y no hay avisos de lluvia.\n\nPara solucionarlo, reconfigura el hub y elige un proveedor meteorológico con previsión horaria, o añade uno como respaldo."
