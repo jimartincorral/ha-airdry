@@ -2,9 +2,11 @@ start_drying:
   fields:
     zone:
       required: true
-      example: Terrace
       selector:
-        text:
+        device:
+          filter:
+            - integration: airdry
+              model: Drying Zone
     load_type:
       required: false
       selector:
@@ -36,36 +38,44 @@ start_drying:
     entry_id:
       required: false
       selector:
-        text:
+        config_entry:
+          integration: airdry
 
 move_drying:
   fields:
     from_zone:
       required: false
-      example: Terrace
       selector:
-        text:
+        device:
+          filter:
+            - integration: airdry
+              model: Drying Zone
     session_id:
       required: false
       selector:
         text:
     to_zone:
       required: true
-      example: Laundry room
       selector:
-        text:
+        device:
+          filter:
+            - integration: airdry
+              model: Drying Zone
     entry_id:
       required: false
       selector:
-        text:
+        config_entry:
+          integration: airdry
 
 finish_drying:
   fields:
     zone:
       required: false
-      example: Terrace
       selector:
-        text:
+        device:
+          filter:
+            - integration: airdry
+              model: Drying Zone
     session_id:
       required: false
       selector:
@@ -84,15 +94,18 @@ finish_drying:
     entry_id:
       required: false
       selector:
-        text:
+        config_entry:
+          integration: airdry
 
 update_load:
   fields:
     zone:
       required: false
-      example: Terrace
       selector:
-        text:
+        device:
+          filter:
+            - integration: airdry
+              model: Drying Zone
     session_id:
       required: false
       selector:
@@ -114,26 +127,33 @@ update_load:
     entry_id:
       required: false
       selector:
-        text:
+        config_entry:
+          integration: airdry
 
 evaluate:
   fields:
     zone:
       required: false
       selector:
-        text:
+        device:
+          filter:
+            - integration: airdry
+              model: Drying Zone
     entry_id:
       required: false
       selector:
-        text:
+        config_entry:
+          integration: airdry
 
 apply_recommended_action:
   fields:
     zone:
       required: true
-      example: Laundry room
       selector:
-        text:
+        device:
+          filter:
+            - integration: airdry
+              model: Drying Zone
     action_type:
       required: false
       selector:
@@ -150,16 +170,20 @@ apply_recommended_action:
     entry_id:
       required: false
       selector:
-        text:
+        config_entry:
+          integration: airdry
 
 reset_calibration:
   fields:
     zone:
       required: true
-      example: Terrace
       selector:
-        text:
+        device:
+          filter:
+            - integration: airdry
+              model: Drying Zone
     entry_id:
       required: false
       selector:
-        text:
+        config_entry:
+          integration: airdry

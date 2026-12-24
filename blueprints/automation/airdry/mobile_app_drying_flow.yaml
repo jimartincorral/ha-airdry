@@ -35,21 +35,30 @@ blueprint:
       icon: mdi:tshirt-crew
       input:
         zone_1:
-          name: Zone 1 name
-          description: Exact AirDry zone name or subentry ID (e.g. Terrace).
+          name: Zone 1
+          description: >-
+            A place where you hang laundry. Names typed in an older version of this blueprint
+            keep working; pick the zones again to remove the "Unknown device" warning.
           selector:
-            text:
+            device:
+              filter:
+                - integration: airdry
+                  model: Drying Zone
         zone_2:
-          name: Zone 2 name
-          description: Exact AirDry zone name or subentry ID (e.g. Laundry room).
+          name: Zone 2
           selector:
-            text:
+            device:
+              filter:
+                - integration: airdry
+                  model: Drying Zone
         zone_3:
-          name: Zone 3 name (optional)
-          description: Optional third AirDry zone name or subentry ID.
+          name: Zone 3 (optional)
           default: ""
           selector:
-            text:
+            device:
+              filter:
+                - integration: airdry
+                  model: Drying Zone
     notifications:
       name: Mobile App notification
       icon: mdi:cellphone-message
@@ -136,8 +145,10 @@ actions:
                 {{ ns.lines | join(' · ') }}
               action_buttons: >-
                 {% set ns = namespace(buttons=[]) %}
-                {% for name in [z1, z2, z3] if name | string | trim != '' %}
-                  {% set ns.buttons = ns.buttons + [{'action': 'AIRDRY::START::' ~ name ~ '::' ~ this.entity_id, 'title': name | string}] %}
+                {% for zone in [z1, z2, z3] | map('default', '', true) | map('string') if zone | trim != '' %}
+                  {# A device ID, or a name typed in an older version of this blueprint #}
+                  {% set name = device_attr(zone, 'name') or ('' if zone is match('^[0-9a-f]{32}$') else zone) %}
+                  {% if name %}{% set ns.buttons = ns.buttons + [{'action': 'AIRDRY::START::' ~ zone ~ '::' ~ this.entity_id, 'title': name}] %}{% endif %}
                 {% endfor %}
                 {{ ns.buttons }}
           - action: "{{ notify_target }}"
@@ -193,7 +204,7 @@ actions:
               - action: "{{ notify_target }}"
                 data:
                   title: "⚠️ Load not started"
-                  message: "Couldn't start a load in {{ tap[2] }}. Check that the zone name in the automation matches AirDry."
+                  message: "Couldn't start a load in {{ device_attr(tap[2], 'name') or tap[2] }}. Check the zones chosen in the automation."
 
       - conditions: "{{ command == 'APPLY' }}"
         sequence:

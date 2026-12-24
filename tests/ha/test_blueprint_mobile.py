@@ -18,6 +18,7 @@ from .common import (
     setup_blueprint,
     setup_hub,
     zone,
+    zone_device,
 )
 
 WASHER = "sensor.washer"
@@ -95,6 +96,28 @@ async def test_one_tap_starts_one_load_with_two_phones(
     # The other phone gets no reply, and its question goes away
     assert len(second.received) == 1
     assert first.cleared == second.cleared == ["airdry_prompt"]
+
+
+async def test_zones_chosen_from_the_list(
+    hass: HomeAssistant, weather: FakeWeather, tmp_path: Path
+) -> None:
+    entry = await _hub(hass)
+    phone = Phone(hass, "phone")
+    # The third zone was deleted from AirDry later
+    await _setup(
+        hass,
+        tmp_path,
+        phone,
+        zone_1=zone_device(hass, entry, "Terrace"),
+        zone_2=zone_device(hass, entry, "Laundry"),
+        zone_3="0123456789abcdef0123456789abcdef",
+    )
+
+    await _set_washer(hass, "finished")
+    assert list(phone.buttons) == ["Terrace", "Laundry"]
+    await phone.tap("Laundry")
+    assert entry.runtime_data.data.sessions[0].zone_name == "Laundry"
+    assert phone.received[-1]["title"] == "AirDry: Laundry"
 
 
 async def test_washer_reconnecting_does_not_ask_again(

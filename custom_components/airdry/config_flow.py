@@ -64,7 +64,7 @@ from .const import (
     ZONE_TYPE_INDOOR,
     ZONE_TYPES,
 )
-from .entity import zone_identifier
+from .coordinator import zone_identifier
 
 
 def _hub_schema(include_name: bool = True) -> vol.Schema:

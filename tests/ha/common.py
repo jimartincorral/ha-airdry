@@ -12,12 +12,17 @@ from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.weather import WeatherEntityFeature
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.helpers import device_registry as dr
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.airdry.const import DOMAIN
-from custom_components.airdry.coordinator import AirDryCoordinator, ZoneRuntimeData
+from custom_components.airdry.coordinator import (
+    AirDryCoordinator,
+    ZoneRuntimeData,
+    zone_identifier,
+)
 
 WEATHER = "weather.home"
 BLUEPRINTS = Path(__file__).parents[2] / "blueprints" / "automation" / "airdry"
@@ -138,6 +143,13 @@ async def setup_hub(
 def zone_id(entry: MockConfigEntry, name: str) -> str:
     """Return the subentry ID of a zone."""
     return next(s.subentry_id for s in entry.subentries.values() if s.title == name)
+
+
+def zone_device(hass: HomeAssistant, entry: MockConfigEntry, name: str) -> str:
+    """Return the device ID of a zone."""
+    identifier = zone_identifier(entry.entry_id, zone_id(entry, name))
+    devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+    return next(device.id for device in devices if identifier in device.identifiers)
 
 
 def zone_data(entry: MockConfigEntry, name: str) -> ZoneRuntimeData:
