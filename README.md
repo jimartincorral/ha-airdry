@@ -4,6 +4,10 @@
 
 Zero external Python dependencies. Configured entirely from the Home Assistant UI using **Config Subentries** (one hub, unlimited indoor/outdoor drying zones).
 
+![Dashboard with a load drying on the terrace and another in the laundry room: time remaining, progress, risks, and advice](https://raw.githubusercontent.com/jimartincorral/ha-airdry/main/docs/images/dashboard.png)
+
+[Installation](#installation) · [Configuration](#configuration) · [Entities](#entities) · [Actions and events](#actions-and-events) · [Blueprints](#blueprints) · [Troubleshooting](#troubleshooting)
+
 ---
 
 ## Features
@@ -13,22 +17,29 @@ Zero external Python dependencies. Configured entirely from the Home Assistant U
 - **48-hour outdoor simulation:** combines your local outdoor sensors (exponential bias correction with a persistent microclimate floor) with cached hourly `weather.get_forecasts`, tuned wind scaling (`v^0.75`), sun exposure, rain gate, wind gust warnings, and sunset checks. Loads that need longer continue at the average rate of those 48 hours.
 - **Smart indoor advice:** compares **indoor vs. outdoor absolute humidity** (not misleading relative humidity) before advising whether to open or close windows, detects window + radiator waste, warns when heating needs ventilation, flags mold risk, and prioritizes equipment by efficiency (dehumidifier, circulation fan, AC `dry` only when `T >= 21 °C` and `RH >= 60%`, or AC `heat` / heating adjustments).
 - **Device-linked actions:** one-tap `airdry.apply_recommended_action` triggers your linked AC, radiator, fan, dehumidifier, or manual boost switch.
-- **Censoring-safe auto-calibration (v1.1):** per-zone manual speed factor (`0.5–2.0`, default `1.0`) combined with optional finish-time feedback (`just_right`, `already_dry`, `still_damp`). Checking late (`already_dry`) **never** slows the model down. Loads that did more than 20% of their drying in another zone do not change the factor.
+- **Censoring-safe auto-calibration:** per-zone manual speed factor (`0.5–2.0`, default `1.0`) combined with optional finish-time feedback (`just_right`, `already_dry`, `still_damp`). Checking late (`already_dry`) **never** slows the model down. Loads that did more than 20% of their drying in another zone do not change the factor.
 - **Decoupled channels:** ships with optional **Mobile App** and **Telegram** automation blueprints.
+- **When to move a load:** estimates how long each load would take in every other zone, and the best time to move it.
+- **Repair notices:** tells you when an entity it uses is missing, or when your weather provider has no hourly forecast.
 - **Localized:** English (`en`) and Spanish (`es`).
 
 ---
 
-## Installation (HACS / Home Assistant Marketplace)
+## Installation
 
-1. Open **HACS / Marketplace** in Home Assistant.
-2. Add custom repository: `https://github.com/jimartincorral/ha-airdry` (category: **Integration**).
-3. Install **AirDry** and restart Home Assistant.
-4. Go to **Settings → Devices & Services → Add Integration → AirDry**.
+Requires Home Assistant 2025.6 or later.
 
-### Manual installation
+[![Open AirDry in the Marketplace or HACS on your Home Assistant](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=jimartincorral&repository=ha-airdry&category=integration)
 
-Copy `custom_components/airdry/` into your Home Assistant `<config>/custom_components/airdry/` directory and restart Home Assistant.
+1. Select the button above and download **AirDry**. If the button doesn't work, open **Settings > Marketplace** (**HACS** before Home Assistant 2026.11), add `https://github.com/jimartincorral/ha-airdry` as a custom repository of type **Integration**, and download it there.
+2. Restart Home Assistant.
+3. Select the button below, or go to **Settings > Devices & services > Add integration** and choose **AirDry**.
+
+[![Add the AirDry integration to your Home Assistant](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=airdry)
+
+**Manual installation:** copy `custom_components/airdry/` into `<config>/custom_components/airdry/` and restart Home Assistant.
+
+**To remove AirDry:** go to **Settings > Devices & services > AirDry**, open the hub's menu, and select **Delete**. This also deletes its loads and calibration. Then remove AirDry from the Marketplace or HACS, and restart Home Assistant.
 
 ---
 
@@ -36,7 +47,7 @@ Copy `custom_components/airdry/` into your Home Assistant `<config>/custom_compo
 
 ### 1. Hub setup
 
-- **Primary weather entity** (required): any `weather.*` entity supporting hourly forecasts.
+- **Primary weather entity** (required): choose one with hourly forecasts. Without them, AirDry assumes that the current weather won't change and can't warn you about coming rain.
 - **Fallback weather entity** (optional).
 - **Outdoor temperature & humidity sensors** (optional): override the weather entity for outdoor absolute humidity calculations.
 - **Central heating schedule or binary sensor** (optional): prevents AirDry from suggesting raising radiators outside heating hours.
@@ -54,42 +65,115 @@ After creating the hub, click **Add drying zone** to add any number of zones:
 - **Indoor room:** requires temperature & humidity sensors; optionally links window/door sensors, AC (`climate`), radiators (`climate`), fans (`fan`), dehumidifier (`humidifier`), or a manual boost switch (if you have a non-integrated AC/fan).
 - **Outdoor (open air) / Outdoor (covered):** optional local T/RH sensors, wind exposure (`exposed`, `partial`, `sheltered`), and sun exposure (`full_sun`, `partial_sun`, `shade`).
 
+### 3. Options
+
+The hub's **Configure** button has these options:
+
+| Option | Default |
+|---|---|
+| Default load type | Normal |
+| Update interval | 10 minutes |
+| Rain probability threshold | 60% |
+| Strong wind gust alert threshold | 35 km/h |
+| Indoor mold risk humidity threshold | 70% |
+| Automatic calibration from finish feedback | On |
+
 ---
 
 ## Entities
 
-### Hub device
+Entity IDs depend on your zone names, areas, and language, so this list uses the names you see in Home Assistant.
+
+### Hub
 
 | Entity | Description |
 |---|---|
-| `sensor.<hub>_best_drying_zone` | Fastest safe zone right now, with full zone comparison in attributes. |
-| `sensor.<hub>_active_sessions` | Count of currently active drying sessions. |
+| **Best drying zone** (sensor) | Fastest safe zone right now, with a comparison of all zones in the attributes. |
+| **Active sessions** (sensor) | Number of loads that are drying. |
 
-### Per-zone device
+### Each zone
 
-| Entity | Type | Description |
-|---|---|---|
-| `sensor.<zone>_status` | `enum` | `idle`, `drying`, `dry`, `rain_alert` (also for dry loads still outside with rain within 6 hours) |
-| `sensor.<zone>_drying_time_estimate` | `duration` (`h`) | Always-live estimate for a fresh normal load (`168` at most). |
-| `sensor.<zone>_time_remaining` | `duration` (`h`) | Remaining time for the active session (`unavailable` when idle). |
-| `sensor.<zone>_estimated_ready` | `timestamp` | Estimated finish timestamp while drying (`unavailable` if the load would need more than a week). |
-| `sensor.<zone>_drying_progress` | `%` | Accumulated drying progress (`0–100%`). |
-| `sensor.<zone>_primary_advice` | `enum` | Prioritized advice code with full `advice_items`, `actionable_suggestions`, VPD, absolute humidity, rain forecast, and wind gusts in attributes. |
-| `binary_sensor.<zone>_drying_active` | `running` | `on` while a session is active. |
-| `binary_sensor.<zone>_rain_risk` | `problem` | Outdoor zones only. |
-| `binary_sensor.<zone>_mold_risk` | `moisture` | Indoor zones only. |
-| `select.<zone>_load_type` | `select` | Type of the next load: `light`, `normal`, `heavy`, `delicate`. Loads already drying keep theirs; use `airdry.update_load` to correct one. |
-| `button.<zone>_start_drying` | `button` | Start a session using the selected load type. |
-| `button.<zone>_mark_dry` | `button` | Close the active session. |
-| `switch.<zone>_manual_boost` | `switch` | Created only if non-integrated AC/fan option is enabled. |
-| `sensor.<zone>_vpd` | Diagnostic | Disabled by default (`kPa`). |
-| `sensor.<zone>_absolute_humidity` | Diagnostic | Disabled by default (`g/m³`). |
+<img src="https://raw.githubusercontent.com/jimartincorral/ha-airdry/main/docs/images/zone.png" alt="Device page of an indoor zone with its controls and sensors" width="420">
+
+If a zone has several loads, these entities show the slowest one, and their attributes list all of them.
+
+| Entity | Description |
+|---|---|
+| **Status** (sensor) | `idle`, `drying`, `dry`, or `rain_alert` (also for dry loads still outside with rain within 6 hours). |
+| **Drying time estimate** (sensor) | Hours a new normal load would take, always up to date (`168` at most). |
+| **Time remaining** (sensor) | Hours left for the active load. Unavailable without one. |
+| **Estimated ready** (sensor) | When the active load should be dry. Unavailable if that would take more than a week. |
+| **Drying progress** (sensor) | Progress of the active load, `0–100%`. |
+| **Primary advice** (sensor) | The most important advice. The attributes have all advice, suggested actions, rain forecast, and wind gusts. |
+| **Drying active** (binary sensor) | On while a load is drying. |
+| **Rain risk** (binary sensor) | Outdoor zones only. |
+| **Mold risk** (binary sensor) | Indoor zones only. |
+| **Load type** (select) | Type of the next load: `light`, `normal`, `heavy`, or `delicate`. Loads already drying keep theirs; use `airdry.update_load` to correct one. |
+| **Start drying** (button) | Starts a load of the selected type. |
+| **Mark dry** (button) | Closes the active load. With several, the one with the most progress. |
+| **Manual AC / fan boost** (switch) | Only if the zone has an AC or fan that isn't in Home Assistant. Turn it on while you use it. |
+| **Vapor pressure deficit** (sensor) | In kPa. Disabled by default. |
+| **Absolute humidity** (sensor) | In g/m³. Disabled by default. |
+
+### Dashboard
+
+The dashboard at the top of this page only uses Home Assistant's own cards. This is the section for one zone. Replace the entity IDs with yours:
+
+```yaml
+type: grid
+cards:
+  - type: heading
+    heading: Terrace
+    icon: mdi:weather-sunny
+  - type: tile
+    entity: sensor.terrace_status
+    name: Status
+  - type: tile
+    entity: sensor.terrace_time_remaining
+    name: Time remaining
+  - type: tile
+    entity: sensor.terrace_drying_progress
+    name: Progress
+    features:
+      - type: bar-gauge
+    grid_options:
+      columns: full
+  - type: tile
+    entity: sensor.terrace_estimated_ready
+    name: Ready
+  - type: tile
+    entity: binary_sensor.terrace_rain_risk
+    name: Rain risk
+  - type: tile
+    entity: sensor.terrace_primary_advice
+    name: Advice
+    grid_options:
+      columns: full
+  - type: tile
+    entity: button.terrace_start_drying
+    name: Start drying
+    hide_state: true
+  - type: tile
+    entity: button.terrace_mark_dry
+    name: Mark dry
+    hide_state: true
+```
 
 ---
 
-## Actions (Services) & Events
+## Actions and events
 
 ### Actions
+
+In the interface you pick zones from a list. In YAML, `zone`, `from_zone`, and `to_zone` also accept the zone's name:
+
+```yaml
+action: airdry.start_drying
+data:
+  zone: Terrace
+  load_type: heavy
+  label: Towels
+```
 
 - `airdry.start_drying` — start a new load (`zone`, optional `load_type`, `initial_progress`, `label`, `replace_existing`). Supports optional response. Replaced loads fire `airdry_session_finished` with `replaced: true`.
 - `airdry.move_drying` — move a load (`to_zone`, plus `session_id` or `from_zone`) keeping progress, delivered units, and start time.
@@ -101,30 +185,49 @@ After creating the hub, click **Add drying zone** to add any number of zones:
 
 ### Events
 
-- `airdry_session_started`
-- `airdry_estimated_dry`
-- `airdry_rain_alert` — rain now or within 2 hours; can repeat for a load after an hour without that risk
-- `airdry_advice_changed`
-- `airdry_session_finished`
+| Event | When | Extra data |
+|---|---|---|
+| `airdry_session_started` | A load starts | `estimated_hours`, `primary_advice` |
+| `airdry_estimated_dry` | A load reaches 100% | |
+| `airdry_rain_alert` | It's raining on a load, or will within 2 hours. Can repeat after an hour without that risk. | `raining_now`, `rain_expected_at`, `rain_probability` |
+| `airdry_advice_changed` | The primary advice for a load changes | `previous_advice`, `primary_advice` |
+| `airdry_session_finished` | A load is closed or replaced | `elapsed_hours`, `final_progress_pct`, `calibration`, `replaced` |
+
+All of them include `entry_id`, `session_id`, `label`, `zone_id`, and `zone_name`.
 
 ---
 
-## Companion Blueprints
+## Blueprints
 
-Import from `blueprints/automation/airdry/` (or via GitHub URL once published):
+### Mobile app
 
-- **Mobile App Drying Flow:** `blueprints/automation/airdry/mobile_app_drying_flow.yaml`. Asks where you hung the laundry when the washer finishes, and how dry it was when you collect it. Create one automation per phone. Any phone can answer, and the question then disappears from the others.
-- **Telegram Interactive Drying Flow:** `blueprints/automation/airdry/telegram_drying_flow.yaml`. Requires Home Assistant 2026.3 or later. Offers all your AirDry zones automatically, and can optionally ask where you hung the laundry when the washer finishes. Create an `input_text` helper to have the active status message update itself.
+Asks where you hung the laundry when the washer finishes, and how dry it was when you collect it. Create one automation per phone. Any phone can answer, and the question then disappears from the others.
 
-To get blueprint changes, re-import the blueprint in **Settings → Automations & scenes → Blueprints**. Your automations keep their settings.
+[![Import the mobile app blueprint into your Home Assistant](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fjimartincorral%2Fha-airdry%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fairdry%2Fmobile_app_drying_flow.yaml)
+
+### Telegram
+
+Requires Home Assistant 2026.3 or later. Offers all your AirDry zones automatically, and can optionally ask where you hung the laundry when the washer finishes. Create an `input_text` helper to have the active status message update itself.
+
+[![Import the Telegram blueprint into your Home Assistant](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fjimartincorral%2Fha-airdry%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fairdry%2Ftelegram_drying_flow.yaml)
+
+### Updating
+
+To get blueprint changes, re-import the blueprint in **Settings > Automations & scenes > Blueprints**. Your automations keep their settings.
 
 ---
 
-## Roadmap
+## Troubleshooting
 
-- **v1.1:** Multiple concurrent loads per zone, per-load move time alternatives (`move_alternatives`), continuous forecast interpolation with startup sensor guard, persistent microclimate bias correction, forecast caching, and censoring-safe auto-calibration from finish feedback (`just_right`, `already_dry`, `still_damp`).
-- **v1.2:** Optimal move-time crossover recommendations (`best_move_timing`, `best_move_at`, `best_move_saving_hours`) for active loads across zones, with rain safety guard.
-- **v1.3:** What-if fan/AC/boost drying previews (`estimate_normal_boost_hours`, `time_remaining_boost_hours`) and weekly heating-schedule-aware indoor projections (`schedule.get_schedule`).
+- **An outdoor zone is unavailable:** neither your weather provider nor a sensor reports the temperature or humidity. Reconfigure the hub and add outdoor sensors.
+- **AirDry never warns about rain:** check **Settings > Repairs**. If your weather provider has no hourly forecast, choose another one or add a fallback.
+- **An entity is missing:** a sensor or device that AirDry uses was deleted, renamed, or disabled. Enable it again, or reconfigure the hub or zone that uses it.
+- **Estimates are too long or too short:** say how dry each load was when you collect it, with a blueprint or the `feedback` of `airdry.finish_drying`. AirDry adapts to each zone. You can also set the zone's speed factor yourself, or start over with `airdry.reset_calibration`.
+- **The phone doesn't ask where you hung the laundry:** the blueprint's **Finished state** has to match your washer sensor's state exactly. Check it in the state tool. Also check the name of the notify action.
+- **The blueprint shows "Unknown device":** the automation still works with the zone's name. Pick the zone from the list to remove the warning.
+- **A sensor's history lacks its attributes:** the long lists of loads and zones aren't recorded, to keep your database small.
+
+To report a problem, [open an issue](https://github.com/jimartincorral/ha-airdry/issues) and attach the diagnostics from the hub's menu (**Download diagnostics**).
 
 ---
 
