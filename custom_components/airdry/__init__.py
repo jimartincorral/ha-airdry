@@ -35,7 +35,7 @@ from .const import (
     SERVICE_START_DRYING,
     SERVICE_UPDATE_LOAD,
 )
-from .coordinator import AirDryCoordinator, select_best_zone
+from .coordinator import AirDryCoordinator, select_best_zone, unknown_zone_error
 from .errors import action_error, input_error
 from .issues import async_clear_issues
 from .storage import AirDryStore
@@ -153,7 +153,7 @@ def _resolve_coordinator(
                 return coord
             except ServiceValidationError:
                 continue
-        raise input_error("unknown_zone", zone=zone_ref)
+        raise unknown_zone_error(hass, zone_ref)
 
     return coordinators[0]
 

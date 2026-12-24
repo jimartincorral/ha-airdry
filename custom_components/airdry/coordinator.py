@@ -15,7 +15,9 @@ from uuid import uuid4
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
@@ -317,6 +319,17 @@ class _IndoorZone:
     rate_pct_h: float
     schedule: list[ScheduleSlot]
     boost_schedule: list[ScheduleSlot] | None
+
+
+def zone_identifier(entry_id: str, zone_id: str) -> tuple[str, str]:
+    """Return the device identifier of a zone."""
+    return (DOMAIN, f"{entry_id}_{zone_id}")
+
+
+def unknown_zone_error(hass: HomeAssistant, zone_ref: str) -> ServiceValidationError:
+    """Return the error for a zone that isn't there, named as the user knows it."""
+    device = dr.async_get(hass).async_get(zone_ref.strip())
+    return input_error("unknown_zone", zone=(device and device.name) or zone_ref)
 
 
 def _manual_calibration(sub: ConfigSubentry) -> float:
@@ -1505,15 +1518,23 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         return alternatives
 
     def resolve_zone_id(self, zone_ref: str) -> str:
-        """Resolve a zone subentry_id or case-insensitive zone name."""
+        """Resolve a zone's device ID, subentry ID, or case-insensitive name."""
         ref = zone_ref.strip()
         if ref in self.entry.subentries:
             return ref
+        device = dr.async_get(self.hass).async_get(ref)
+        if device:
+            for sub in self._zone_subentries():
+                if zone_identifier(self.entry.entry_id, sub.subentry_id) in device.identifiers:
+                    return sub.subentry_id
         ref_lower = ref.lower()
         for sub in self._zone_subentries():
             if sub.title.lower() == ref_lower:
                 return sub.subentry_id
-        raise input_error("unknown_zone", zone=zone_ref)
+        raise unknown_zone_error(self.hass, zone_ref)
+
+    def _zone_name(self, zone_id: str) -> str:
+        return self.entry.subentries[zone_id].title
 
     def find_session(
         self, session_id: str, zone_ref: str | None = None
@@ -1524,9 +1545,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             for session in zone_sessions:
                 if session.session_id != sid:
                     continue
-                if zone_ref is not None and self.resolve_zone_id(zone_ref) != zone_id:
+                if zone_ref is not None and (asked := self.resolve_zone_id(zone_ref)) != zone_id:
                     raise input_error(
-                        "session_not_in_zone", session_id=session_id, zone=zone_ref
+                        "session_not_in_zone", session_id=session_id, zone=self._zone_name(asked)
                     )
                 return zone_id, session
         raise input_error("unknown_session", session_id=session_id)
@@ -1536,7 +1557,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         zone_id = self.resolve_zone_id(zone_ref)
         sessions = self.store.sessions.get(zone_id)
         if not sessions:
-            raise input_error("no_active_load", zone=zone_ref)
+            raise input_error("no_active_load", zone=self._zone_name(zone_id))
         return zone_id, sessions
 
     def _save_now_marker(self) -> None:
@@ -1562,7 +1583,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         if replace_existing:
             existing, replaced = [], existing
         elif len(existing) >= MAX_SESSIONS_PER_ZONE:
-            raise input_error("too_many_loads", maximum=MAX_SESSIONS_PER_ZONE, zone=zone_id)
+            raise input_error(
+                "too_many_loads", maximum=MAX_SESSIONS_PER_ZONE, zone=self._zone_name(resolved_id)
+            )
 
         now = dt_util.utcnow()
         init_p = clamp(float(initial_progress), 0.0, 100.0)
@@ -1644,7 +1667,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
         dst_list = list(self.store.sessions.get(dst_id, []))
         if len(dst_list) >= MAX_SESSIONS_PER_ZONE:
-            raise input_error("too_many_loads", maximum=MAX_SESSIONS_PER_ZONE, zone=to_zone)
+            raise input_error(
+                "too_many_loads", maximum=MAX_SESSIONS_PER_ZONE, zone=self._zone_name(dst_id)
+            )
 
         src_list = [s for s in self.store.sessions.get(src_id, []) if s.session_id != session.session_id]
         if src_list:
@@ -1688,7 +1713,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         elif zone_id:
             resolved_id, (session, *others) = self._find_sessions(zone_id)
             if others:
-                raise input_error("several_loads", zone=zone_id)
+                raise input_error("several_loads", zone=self._zone_name(resolved_id))
         else:
             raise input_error("zone_or_session_required")
 

@@ -6,17 +6,12 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MANUFACTURER, MODEL_HUB, MODEL_ZONE
-from .coordinator import AirDryCoordinator, ZoneRuntimeData
+from .coordinator import AirDryCoordinator, ZoneRuntimeData, zone_identifier
 
 
 def zone_unique_id(entry_id: str, zone_id: str, key: str) -> str:
     """Return the unique ID of a zone entity."""
     return f"{entry_id}_{zone_id}_{key}"
-
-
-def zone_identifier(entry_id: str, zone_id: str) -> tuple[str, str]:
-    """Return the device identifier of a zone."""
-    return (DOMAIN, f"{entry_id}_{zone_id}")
 
 
 class AirDryHubEntity(CoordinatorEntity[AirDryCoordinator]):

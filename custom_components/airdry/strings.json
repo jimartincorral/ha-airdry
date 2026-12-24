@@ -282,7 +282,7 @@
       "fields": {
         "zone": {
           "name": "Zone",
-          "description": "Drying zone name or subentry ID."
+          "description": "Where you hung the laundry. In YAML you can also write the zone's name."
         },
         "load_type": {
           "name": "Load type",
@@ -301,8 +301,8 @@
           "description": "When true, closes existing active loads in that zone before starting the new one."
         },
         "entry_id": {
-          "name": "Hub entry ID",
-          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+          "name": "Hub",
+          "description": "The AirDry hub, if you have several. Not needed when you pick a zone or give a session ID."
         }
       }
     },
@@ -312,7 +312,7 @@
       "fields": {
         "from_zone": {
           "name": "From zone",
-          "description": "Source drying zone name or subentry ID (optional when session_id is provided)."
+          "description": "Where the load is now. Not needed if you give the session ID. In YAML you can also write the zone's name."
         },
         "session_id": {
           "name": "Session ID",
@@ -320,11 +320,11 @@
         },
         "to_zone": {
           "name": "To zone",
-          "description": "Destination drying zone name or subentry ID."
+          "description": "Where the load goes. In YAML you can also write the zone's name."
         },
         "entry_id": {
-          "name": "Hub entry ID",
-          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+          "name": "Hub",
+          "description": "The AirDry hub, if you have several. Not needed when you pick a zone or give a session ID."
         }
       }
     },
@@ -334,7 +334,7 @@
       "fields": {
         "zone": {
           "name": "Zone",
-          "description": "Drying zone name or subentry ID (optional when session_id is provided)."
+          "description": "Where the load is. Not needed if you give the session ID. In YAML you can also write the zone's name."
         },
         "session_id": {
           "name": "Session ID",
@@ -345,8 +345,8 @@
           "description": "Optional feedback for censoring-safe calibration. Choose \"Already dry\" when you checked late (never slows the model down)."
         },
         "entry_id": {
-          "name": "Hub entry ID",
-          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+          "name": "Hub",
+          "description": "The AirDry hub, if you have several. Not needed when you pick a zone or give a session ID."
         }
       }
     },
@@ -356,7 +356,7 @@
       "fields": {
         "zone": {
           "name": "Zone",
-          "description": "Drying zone name or subentry ID. Enough if the zone has only one load."
+          "description": "Where the load is. Enough if the zone has only one load. In YAML you can also write the zone's name."
         },
         "session_id": {
           "name": "Session ID",
@@ -371,8 +371,8 @@
           "description": "New label for the load. Leave the text empty to remove the label."
         },
         "entry_id": {
-          "name": "Hub entry ID",
-          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+          "name": "Hub",
+          "description": "The AirDry hub, if you have several. Not needed when you pick a zone or give a session ID."
         }
       }
     },
@@ -382,11 +382,11 @@
       "fields": {
         "zone": {
           "name": "Zone",
-          "description": "Optional drying zone name or subentry ID. Leave empty to evaluate all zones of all hubs."
+          "description": "Leave empty to evaluate all zones of all hubs. In YAML you can also write the zone's name."
         },
         "entry_id": {
-          "name": "Hub entry ID",
-          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+          "name": "Hub",
+          "description": "The AirDry hub to evaluate, if you have several and only want one."
         }
       }
     },
@@ -396,15 +396,15 @@
       "fields": {
         "zone": {
           "name": "Zone",
-          "description": "Drying zone name or subentry ID."
+          "description": "The zone whose advice to apply. In YAML you can also write the zone's name."
         },
         "action_type": {
           "name": "Action type",
           "description": "Optional specific action type to execute. Defaults to the first recommended action."
         },
         "entry_id": {
-          "name": "Hub entry ID",
-          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+          "name": "Hub",
+          "description": "The AirDry hub, if you have several. Not needed when you pick a zone or give a session ID."
         }
       }
     },
@@ -414,11 +414,11 @@
       "fields": {
         "zone": {
           "name": "Zone",
-          "description": "Drying zone name or subentry ID."
+          "description": "The zone to reset. In YAML you can also write the zone's name."
         },
         "entry_id": {
-          "name": "Hub entry ID",
-          "description": "Optional config entry ID when multiple AirDry hubs are configured."
+          "name": "Hub",
+          "description": "The AirDry hub, if you have several. Not needed when you pick a zone or give a session ID."
         }
       }
     }
