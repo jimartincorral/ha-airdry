@@ -72,6 +72,7 @@ from .const import (
     EVENT_SESSION_FINISHED,
     EVENT_SESSION_STARTED,
     FEEDBACK_NONE,
+    FEEDBACK_STILL_DAMP,
     FORECAST_CACHE_TTL_MINUTES,
     FORECAST_MAX_AGE_HOURS,
     LOAD_NORMAL,
@@ -134,6 +135,7 @@ from .physics import (
     load_factor_for,
     ready_at,
     remaining_effective_units,
+    set_back_damp_load,
     simulate_outdoor_drying,
     sunlight_uv,
     upcoming_forecast,
@@ -1779,10 +1781,49 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         await self.store.async_save()
         self._save_now_marker()
         await self.async_refresh()
-        sess_rt = next(
-            s for s in self.data.zones[resolved_id].sessions if s.session_id == session.session_id
+        return self._load_payload(resolved_id, session)
+
+    def _find_checked_load(
+        self, zone_id: str | None, session_id: str | None
+    ) -> tuple[str, SessionState]:
+        """Return the zone ID and the load, the most advanced one if only the zone is given."""
+        if session_id:
+            return self.find_session(session_id, zone_id)
+        if not zone_id:
+            raise input_error("zone_or_session_required")
+        resolved_id, sessions = self._find_sessions(zone_id)
+        return resolved_id, max(
+            sessions, key=lambda s: (s.progress_pct, -s.started_at.timestamp())
         )
-        return {**self.build_evaluation_payload(resolved_id), "session": sess_rt.as_dict()}
+
+    def _calibrate(
+        self, zone_id: str, session: SessionState, feedback: str, now: datetime
+    ) -> dict[str, Any]:
+        """Learn from how dry a load was, and return a summary."""
+        if not self._option(CONF_AUTO_CALIBRATION, DEFAULT_AUTO_CALIBRATION):
+            return {"applied": False, "reason": "disabled"}
+        factor, samples = self._auto_calibration_info(zone_id)
+        result = compute_calibration_update(
+            current_factor=factor,
+            delivered_units=session.delivered_units,
+            feedback=feedback,
+            elapsed_hours=_elapsed_hours(session, now),
+            units_elsewhere=session.units_before_move,
+        )
+        if result.applied:
+            samples += 1
+            self.store.auto_calibration[zone_id] = {
+                "factor": result.new_factor,
+                "samples": samples,
+                "last_updated": now.isoformat(),
+            }
+        return {
+            "applied": result.applied,
+            "reason": result.reason,
+            "old_factor": result.old_factor,
+            "new_factor": result.new_factor,
+            "samples": samples,
+        }
 
     async def async_finish_drying(
         self,
@@ -1791,18 +1832,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         feedback: str = FEEDBACK_NONE,
     ) -> dict[str, Any]:
         """Finish an active drying load and optionally apply censoring-safe calibration."""
-        if session_id:
-            resolved_id, session = self.find_session(session_id, zone_id)
-        elif zone_id:
-            resolved_id, zone_list = self._find_sessions(zone_id)
-            # Pick the load with highest progress (tie-break oldest started_at)
-            session = max(
-                zone_list,
-                key=lambda s: (s.progress_pct, -s.started_at.timestamp()),
-            )
-        else:
-            raise input_error("zone_or_session_required")
-
+        resolved_id, session = self._find_checked_load(zone_id, session_id)
         remaining = [
             s for s in self.store.sessions.get(resolved_id, []) if s.session_id != session.session_id
         ]
@@ -1814,42 +1844,35 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
 
         now = dt_util.utcnow()
         self._credit_drying(session, resolved_id, now)
-        duration_hours = _elapsed_hours(session, now)
-
-        calibration_summary: dict[str, Any] = {
-            "applied": False,
-            "reason": "disabled" if not bool(self._option(CONF_AUTO_CALIBRATION, DEFAULT_AUTO_CALIBRATION)) else "no_feedback",
-        }
-        if bool(self._option(CONF_AUTO_CALIBRATION, DEFAULT_AUTO_CALIBRATION)):
-            cur_factor, cur_samples = self._auto_calibration_info(resolved_id)
-            cal_res = compute_calibration_update(
-                current_factor=cur_factor,
-                delivered_units=session.delivered_units,
-                feedback=feedback,
-                elapsed_hours=duration_hours,
-                units_elsewhere=session.units_before_move,
-            )
-            calibration_summary = {
-                "applied": cal_res.applied,
-                "reason": cal_res.reason,
-                "old_factor": cal_res.old_factor,
-                "new_factor": cal_res.new_factor,
-                "samples": cur_samples + (1 if cal_res.applied else 0),
-            }
-            if cal_res.applied:
-                self.store.auto_calibration[resolved_id] = {
-                    "factor": cal_res.new_factor,
-                    "samples": cur_samples + 1,
-                    "last_updated": now.isoformat(),
-                }
-
+        calibration = self._calibrate(resolved_id, session, feedback, now)
         await self.store.async_save()
         self._save_now_marker()
         await self.async_refresh()
 
         return self._announce_finished(
-            session, resolved_id, now, feedback, calibration_summary, len(remaining)
+            session, resolved_id, now, feedback, calibration, len(remaining)
         )
+
+    async def async_keep_drying(
+        self, zone_id: str | None = None, session_id: str | None = None
+    ) -> dict[str, Any]:
+        """Keep a load that is still damp, and learn that its zone dries slower."""
+        resolved_id, session = self._find_checked_load(zone_id, session_id)
+        now = dt_util.utcnow()
+        self._credit_drying(session, resolved_id, now)
+        calibration = self._calibrate(resolved_id, session, FEEDBACK_STILL_DAMP, now)
+        set_back_damp_load(session)
+        await self.store.async_save()
+        self._save_now_marker()
+        await self.async_refresh()
+        return {**self._load_payload(resolved_id, session), "calibration": calibration}
+
+    def _load_payload(self, zone_id: str, session: SessionState) -> dict[str, Any]:
+        """Return the details of a zone and one of its loads."""
+        load = next(
+            s for s in self.data.zones[zone_id].sessions if s.session_id == session.session_id
+        )
+        return {**self.build_evaluation_payload(zone_id), "session": load.as_dict()}
 
     def _announce_finished(
         self,

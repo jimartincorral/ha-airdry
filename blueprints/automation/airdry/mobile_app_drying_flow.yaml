@@ -5,6 +5,7 @@ blueprint:
     Mobile App notifications. Ask where the laundry was hung, show the drying estimate and
     advice, apply recommended climate actions, ask how dry the load was to calibrate future
     estimates, and optionally receive dry and rain alerts. Create one automation per phone.
+    Needs AirDry 1.6.0 or later.
   domain: automation
   author: "@jimartincorral"
   source_url: https://github.com/jimartincorral/ha-airdry/blob/main/blueprints/automation/airdry/mobile_app_drying_flow.yaml
@@ -45,7 +46,8 @@ blueprint:
                 - integration: airdry
                   model: Drying Zone
         zone_2:
-          name: Zone 2
+          name: Zone 2 (optional)
+          default: ""
           selector:
             device:
               filter:
@@ -145,7 +147,7 @@ actions:
                 {{ ns.lines | join(' · ') }}
               action_buttons: >-
                 {% set ns = namespace(buttons=[]) %}
-                {% for zone in [z1, z2, z3] | map('default', '', true) | map('string') if zone | trim != '' %}
+                {% for zone in [z1, z2, z3] | map('default', '', true) | map('string') | unique if zone | trim != '' %}
                   {# A device ID, or a name typed in an older version of this blueprint #}
                   {% set name = device_attr(zone, 'name') or ('' if zone is match('^[0-9a-f]{32}$') else zone) %}
                   {% if name %}{% set ns.buttons = ns.buttons + [{'action': 'AIRDRY::START::' ~ zone ~ '::' ~ this.entity_id, 'title': name}] %}{% endif %}
@@ -229,7 +231,7 @@ actions:
           - action: "{{ notify_target }}"
             data:
               title: "How dry was it?"
-              message: "Your answer closes the load and helps calibrate future estimates."
+              message: "Your answer helps calibrate future estimates. If it's still damp, the load stays open."
               data:
                 tag: "airdry_{{ tap[2] }}"
                 actions:
@@ -237,7 +239,7 @@ actions:
                     title: "✅ Just right"
                   - action: "AIRDRY::CLOSE::{{ tap[2] }}::already_dry::{{ this.entity_id }}"
                     title: "⏰ Already dry"
-                  - action: "AIRDRY::CLOSE::{{ tap[2] }}::still_damp::{{ this.entity_id }}"
+                  - action: "AIRDRY::DAMP::{{ tap[2] }}::{{ this.entity_id }}"
                     title: "💧 Still damp"
 
       - conditions: "{{ command == 'CLOSE' }}"
@@ -257,6 +259,34 @@ actions:
                 {% if done is mapping %}Load closed after {{ done.elapsed_hours }}h.
                 {%- if done.calibration.applied %} Calibration: {{ done.calibration.old_factor }} → {{ done.calibration.new_factor }}.{% endif %}
                 {% else %}That load was already closed.{% endif %}
+
+      - conditions: "{{ command == 'DAMP' }}"
+        sequence:
+          - variables:
+              kept: null
+          - action: airdry.keep_drying
+            continue_on_error: true
+            data:
+              session_id: "{{ tap[2] }}"
+            response_variable: kept
+          - if: "{{ kept is mapping }}"
+            then:
+              - action: "{{ notify_target }}"
+                data:
+                  title: "AirDry: {{ kept.name }} still drying"
+                  message: >-
+                    Load kept open{{ (', ~' ~ kept.session.time_remaining_hours ~ 'h left') if kept.session.time_remaining_hours is not none else '' }}.
+                    {%- if kept.calibration.applied %} Calibration: {{ kept.calibration.old_factor }} → {{ kept.calibration.new_factor }}.{% endif %}
+                  data:
+                    tag: "airdry_{{ tap[2] }}"
+                    actions:
+                      - action: "AIRDRY::DONE::{{ tap[2] }}::{{ this.entity_id }}"
+                        title: "✅ Mark dry"
+            else:
+              - action: "{{ notify_target }}"
+                data:
+                  title: AirDry
+                  message: That load was already closed.
 
       - conditions: "{{ trigger.id == 'estimated_dry' }}"
         sequence:

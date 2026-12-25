@@ -57,6 +57,7 @@ class Phone:
 async def _setup(hass: HomeAssistant, tmp_path: Path, *phones: Phone, **inputs: Any) -> None:
     hass.states.async_set(WASHER, "running")
     base = {"washer_entity": WASHER, "zone_1": "Terrace", "zone_2": "Laundry", **inputs}
+    base = {name: value for name, value in base.items() if value is not None}
     await setup_blueprint(
         hass,
         tmp_path,
@@ -120,6 +121,30 @@ async def test_zones_chosen_from_the_list(
     assert phone.received[-1]["title"] == "AirDry: Laundry"
 
 
+async def test_one_zone_is_enough(
+    hass: HomeAssistant, weather: FakeWeather, tmp_path: Path
+) -> None:
+    entry = await setup_hub(hass, zone("Terrace", "outdoor"))
+    phone = Phone(hass, "phone")
+    await _setup(hass, tmp_path, phone, zone_2=None)
+
+    await _set_washer(hass, "finished")
+    assert list(phone.buttons) == ["Terrace"]
+    await phone.tap("Terrace")
+    assert len(entry.runtime_data.data.sessions) == 1
+
+
+async def test_zone_chosen_twice(
+    hass: HomeAssistant, weather: FakeWeather, tmp_path: Path
+) -> None:
+    await _hub(hass)
+    phone = Phone(hass, "phone")
+    await _setup(hass, tmp_path, phone, zone_3="Terrace")
+    await _set_washer(hass, "finished")
+    actions = phone.received[-1]["data"]["actions"]
+    assert [button["title"] for button in actions] == ["Terrace", "Laundry"]
+
+
 async def test_washer_reconnecting_does_not_ask_again(
     hass: HomeAssistant, weather: FakeWeather, tmp_path: Path
 ) -> None:
@@ -155,7 +180,7 @@ async def test_feedback_calibrates_and_clears_notifications(
     assert list(second.buttons) == ["✅ Just right", "⏰ Already dry", "💧 Still damp"]
     assert first.received[-1]["title"] == "✅ Laundry likely dry (Terrace)"
 
-    await second.tap("💧 Still damp")
+    await second.tap("✅ Just right")
     assert entry.runtime_data.data.sessions == []
     assert "Load closed after" in second.received[-1]["message"]
     assert "Calibration: 1.0 →" in second.received[-1]["message"]
@@ -165,6 +190,60 @@ async def test_feedback_calibrates_and_clears_notifications(
     await first.tap("✅ Mark dry")
     await first.tap("✅ Just right")
     assert first.received[-1]["message"] == "That load was already closed."
+
+
+async def test_damp_load_stays_open(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory, tmp_path: Path
+) -> None:
+    entry = await _hub(hass)
+    phone = Phone(hass, "phone")
+    await _setup(hass, tmp_path, phone)
+    await _set_washer(hass, "finished")
+    await phone.tap("Terrace")
+    await advance_until_dry(hass, freezer, entry, "Terrace")
+    await settle(hass)
+    await phone.tap("✅ Mark dry")
+    assert "still damp, the load stays open" in phone.received[-1]["message"]
+
+    await phone.tap("💧 Still damp")
+    (load,) = entry.runtime_data.data.sessions
+    assert load.progress_pct < 100
+    assert phone.received[-1]["title"] == "AirDry: Terrace still drying"
+    message = phone.received[-1]["message"]
+    assert message.startswith(f"Load kept open, ~{load.time_remaining_hours}h left. Calibration: 1.0 →")
+    assert phone.received[-1]["data"]["tag"] == f"airdry_{load.session_id}"
+    assert list(phone.buttons) == ["✅ Mark dry"]
+
+    # It's announced again, and the answer closes it
+    await advance_until_dry(hass, freezer, entry, "Terrace")
+    await settle(hass)
+    assert phone.received[-1]["title"] == "✅ Laundry likely dry (Terrace)"
+    await phone.tap("✅ Mark dry")
+    answers = phone.buttons
+    await phone.tap("✅ Just right")
+    assert entry.runtime_data.data.sessions == []
+
+    # Someone else closed it before the answer
+    hass.bus.async_fire("mobile_app_notification_action", {"action": answers["💧 Still damp"]})
+    await settle(hass)
+    assert phone.received[-1]["message"] == "That load was already closed."
+
+
+async def test_damp_load_without_estimate(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory, tmp_path: Path
+) -> None:
+    weather.forecast_available = False
+    weather.set_state("unavailable")
+    entry = await _hub(hass)
+    await advance(hass, freezer, entry, 10)
+    phone = Phone(hass, "phone")
+    await _setup(hass, tmp_path, phone)
+    await _set_washer(hass, "finished")
+    await phone.tap("Terrace")
+    await phone.tap("✅ Mark dry")
+    await phone.tap("💧 Still damp")
+    assert phone.received[-1]["message"] == "Load kept open."
+    assert len(entry.runtime_data.data.sessions) == 1
 
 
 async def test_failures_are_reported(

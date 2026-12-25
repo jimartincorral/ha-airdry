@@ -205,6 +205,32 @@ async def test_manage_loads_in_three_zones(
     assert len(telegram.messages) == 1
 
 
+async def test_damp_load_stays_open(
+    hass: HomeAssistant, telegram: Telegram, freezer: FrozenDateTimeFactory, tmp_path: Path
+) -> None:
+    entry = await setup_hub(hass, zone("Terrace", "outdoor"), zone("Patio", "outdoor"))
+    await _setup(hass, tmp_path)
+    await entry.runtime_data.async_start_drying("Terrace")
+    await advance_until_dry(hass, freezer, entry, "Terrace")
+    await telegram.write("/tender")
+    assert "Ready to check!" in telegram.text
+
+    await telegram.tap("✅ Dry #1")
+    assert "If it's still damp, the load stays open" in telegram.text
+    damp = telegram.messages[1]["buttons"]["💧 Still damp"]
+    await telegram.tap("💧 Still damp")
+    (load,) = entry.runtime_data.data.sessions
+    assert telegram.answers[-1] == (f"Kept open, ~{load.time_remaining_hours}h left", False)
+    assert f"Remaining: ~{load.time_remaining_hours}h" in telegram.text
+    assert _tracker(hass).startswith(f"{HOME_CHAT}:1:live:")
+
+    # Someone else closes it before the answer
+    await entry.runtime_data.async_finish_drying("Terrace")
+    await telegram.send_callback(damp, 1)
+    assert telegram.answers[-1] == ("Already closed", False)
+    assert "already closed" in telegram.text
+
+
 async def test_move_directly_with_two_zones(
     hass: HomeAssistant, telegram: Telegram, tmp_path: Path
 ) -> None:

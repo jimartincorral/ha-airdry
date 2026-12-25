@@ -60,6 +60,7 @@ _MIN_WBD_INDOOR = 0.4
 _MIN_WBD_OUTDOOR = 0.3
 _MIN_DRY_RATE = 0.8
 _REWET_RATE_PCT_H = 12.0
+_STILL_DAMP_NEED = 1.15  # Drying that a still damp load needs, relative to what it got
 
 _HOUR = timedelta(hours=1)
 # Forecast values that change steadily from one point to the next
@@ -235,6 +236,12 @@ def progress_from_remaining_units(rem_units: float) -> float:
         _FALLING_START_PCT,
         100.0,
     )
+
+
+# How far a load can be at most if it is still damp
+STILL_DAMP_PROGRESS_PCT = progress_from_remaining_units(
+    TOTAL_EFFECTIVE_UNITS * (1.0 - 1.0 / _STILL_DAMP_NEED)
+)
 
 
 def compute_psychrometrics(temp_c: float, rh_pct: float) -> Psychrometrics:
@@ -783,13 +790,26 @@ def advance_session(
         delta_minutes,
         is_getting_wet=is_getting_wet,
     )
-    if not is_getting_wet:
+    if is_getting_wet:
+        _forget_undone_drying(session)
+    else:
         session.delivered_units += compute_delivered_units_step(
             rate_normal_pct_h, session.load_type, delta_minutes
         )
-        return
-    # Rain undid part of the drying. Calibration must not count that part, and the
-    # load has to dry, and be announced as dry, again.
+
+
+def set_back_damp_load(session: SessionState) -> None:
+    """Set back the progress of a load that is still damp, if it should be drier by now."""
+    session.progress_pct = min(session.progress_pct, STILL_DAMP_PROGRESS_PCT)
+    _forget_undone_drying(session)
+
+
+def _forget_undone_drying(session: SessionState) -> None:
+    """Match a load to its progress after that was set back.
+
+    Calibration must not count drying that was undone, and the load has to dry, and be
+    announced as dry, again.
+    """
     session.delivered_units = TOTAL_EFFECTIVE_UNITS - remaining_effective_units(
         session.progress_pct
     )
@@ -868,7 +888,7 @@ def compute_calibration_update(
         # Right-censored: NEVER increases factor (clothes still need more time).
         if ratio <= 0.88:
             return CalibrationUpdateResult(False, "consistent_with_model", cur_r, cur_r)
-        implied = max(0.60, TOTAL_EFFECTIVE_UNITS / (delivered_units * 1.15))
+        implied = max(0.60, TOTAL_EFFECTIVE_UNITS / (delivered_units * _STILL_DAMP_NEED))
         target = cur * implied
         cand = cur + 0.20 * (target - cur)
         new_f = clamp(cand, cur * 0.90, cur)

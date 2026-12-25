@@ -300,6 +300,39 @@ class TestOutdoorSimulation(unittest.TestCase):
         self.assertLess(sd_late.new_factor, 1.0)
         self.assertGreaterEqual(sd_late.new_factor, 0.90)
 
+    def test_still_damp_load_dries_again(self) -> None:
+        load = physics.SessionState(
+            started_at=datetime(2026, 6, 1, 10, tzinfo=UTC),
+            progress_pct=100.0,
+            delivered_units=physics.TOTAL_EFFECTIVE_UNITS * 1.2,
+            initial_units=physics.TOTAL_EFFECTIVE_UNITS,
+            dry_event_sent=True,
+        )
+        physics.set_back_damp_load(load)
+        self.assertAlmostEqual(load.progress_pct, physics.STILL_DAMP_PROGRESS_PCT)
+        self.assertFalse(load.dry_event_sent)
+        # It needs 15% more than it got, which is also what calibration assumes
+        missing = physics.remaining_effective_units(load.progress_pct)
+        self.assertAlmostEqual(load.delivered_units * 1.15, physics.TOTAL_EFFECTIVE_UNITS)
+        self.assertAlmostEqual(load.delivered_units + missing, physics.TOTAL_EFFECTIVE_UNITS)
+        self.assertLessEqual(load.initial_units, load.delivered_units)
+        # Saying it twice doesn't count twice
+        again = physics.compute_calibration_update(
+            1.0, load.delivered_units, const.FEEDBACK_STILL_DAMP, 10.0
+        )
+        self.assertFalse(again.applied)
+
+    def test_damp_load_that_should_be_damp_keeps_its_progress(self) -> None:
+        units = physics.TOTAL_EFFECTIVE_UNITS - physics.remaining_effective_units(60.0)
+        load = physics.SessionState(
+            started_at=datetime(2026, 6, 1, 10, tzinfo=UTC),
+            progress_pct=60.0,
+            delivered_units=units,
+        )
+        physics.set_back_damp_load(load)
+        self.assertEqual(load.progress_pct, 60.0)
+        self.assertAlmostEqual(load.delivered_units, units)
+
     def test_move_alternatives_indoor_and_outdoor(self) -> None:
         now = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
         indoor_spec = physics.ZoneSpec(

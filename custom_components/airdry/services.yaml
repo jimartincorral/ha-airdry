@@ -97,6 +97,25 @@ finish_drying:
         config_entry:
           integration: airdry
 
+keep_drying:
+  fields:
+    zone:
+      required: false
+      selector:
+        device:
+          filter:
+            - integration: airdry
+              model: Drying Zone
+    session_id:
+      required: false
+      selector:
+        text:
+    entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: airdry
+
 update_load:
   fields:
     zone:

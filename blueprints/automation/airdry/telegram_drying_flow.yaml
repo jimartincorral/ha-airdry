@@ -7,7 +7,7 @@ blueprint:
     close loads with censoring-safe dryness feedback. All AirDry zones are offered
     automatically. Optionally asks where the laundry was hung when the washing machine
     finishes, and keeps the active status message silently updated while laundry is drying.
-    One automation serves every chat your bot allows.
+    One automation serves every chat your bot allows. Needs AirDry 1.6.0 or later.
   domain: automation
   author: "@jimartincorral"
   source_url: https://github.com/jimartincorral/ha-airdry/blob/main/blueprints/automation/airdry/telegram_drying_flow.yaml
@@ -243,13 +243,20 @@ actions:
               zone: "{{ args[0] }}"
               action_type: "{{ args[1:] | join('_') }}"
             response_variable: result
+      - conditions: "{{ command == 'fb' and args | length == 2 and args[0] == 'sd' }}"
+        sequence:
+          - action: airdry.keep_drying
+            continue_on_error: true
+            data:
+              session_id: "{{ args[1] }}"
+            response_variable: result
       - conditions: "{{ command == 'fb' and args | length == 2 }}"
         sequence:
           - action: airdry.finish_drying
             continue_on_error: true
             data:
               session_id: "{{ args[1] }}"
-              feedback: "{{ {'jr': 'just_right', 'ad': 'already_dry', 'sd': 'still_damp'}.get(args[0], 'none') }}"
+              feedback: "{{ {'jr': 'just_right', 'ad': 'already_dry'}.get(args[0], 'none') }}"
             response_variable: result
 
   - action: airdry.evaluate
@@ -260,8 +267,9 @@ actions:
       # What the button refers to; none if it is from an older message
       zone: "{{ zones | selectattr('zone_id', 'eq', args[0] | default('')) | first | default(none) }}"
       load: "{{ loads | selectattr('session_id', 'eq', args[0] | default('')) | first | default(none) }}"
+      kept_open: "{{ command == 'fb' and args[0] | default('') == 'sd' and result is mapping }}"
       view: >-
-        {% if command == 'fb' %}closed
+        {% if command == 'fb' and not kept_open %}closed
         {% elif command == 'add' %}add
         {% elif command == 'pick' and zone %}load_type
         {% elif command == 'ask' and load %}feedback
@@ -323,7 +331,7 @@ actions:
             {% set ns.lines = ns.lines + ['• ' ~ alt.zone_name ~ ': ~' ~ alt.time_remaining_hours ~ 'h left' ~ (' 🌧️' if alt.rain_risk else '')] %}
           {% endfor %}
           {{ ns.lines | join('\n') }}
-        {% elif view == 'feedback' %}How was the laundry when you checked? (Helps calibrate safely — picking 'Already dry' never slows estimates down.)
+        {% elif view == 'feedback' %}How was the laundry when you checked? If it's still damp, the load stays open. (Helps calibrate safely — picking 'Already dry' never slows estimates down.)
         {% elif view == 'closed' and result is mapping %}
           ✅ Load collected from {{ result.zone_name }} ({{ result.elapsed_hours }}h, est. {{ result.final_progress_pct }}%).
           {{- ('\nCalibration: ' ~ result.calibration.old_factor ~ ' → ' ~ result.calibration.new_factor) if result.calibration.applied else '' }}
@@ -374,6 +382,7 @@ actions:
             {% if command == 'start' %}{{ 'Load started in ' ~ result.name if not failed else "⚠️ Couldn't start the load. The zone may have changed or be full." }}
             {% elif command == 'mv' %}{{ 'Moved to ' ~ result.name if not failed else "⚠️ Couldn't move the load. It may already be closed." }}
             {% elif command == 'apply' %}{{ 'Action applied' if not failed else "⚠️ Couldn't apply the action. The advice may have changed, or the device didn't respond." }}
+            {% elif kept_open %}Kept open{{ (', ~' ~ result.session.time_remaining_hours ~ 'h left') if result.session.time_remaining_hours is not none else '' }}
             {% elif view == 'closed' %}{{ 'Finished' if result is mapping else 'Already closed' }}
             {% elif view == 'add' %}Add another load
             {% elif view == 'load_type' %}Zone: {{ zone.name }}
