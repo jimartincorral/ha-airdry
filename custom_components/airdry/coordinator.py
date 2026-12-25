@@ -12,10 +12,12 @@ from time import monotonic
 from typing import Any
 from uuid import uuid4
 
+from astral import Observer
+from astral.sun import elevation
 from homeassistant.components.climate import HVACMode
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
@@ -96,7 +98,13 @@ from .const import (
     ZONE_TYPE_INDOOR,
     ZONE_TYPE_OUTDOOR,
 )
-from .devices import async_run_action, first_available, heating_mode, supports_mode
+from .devices import (
+    active_ac_mode,
+    async_run_action,
+    first_available,
+    heating_mode,
+    supports_mode,
+)
 from .errors import action_error, input_error
 from .issues import async_check_entities, async_check_weather
 from .physics import (
@@ -122,10 +130,12 @@ from .physics import (
     compute_psychrometrics,
     correct_load_type,
     estimate_indoor_schedule_hours,
+    hourly_forecast,
     load_factor_for,
     ready_at,
     remaining_effective_units,
     simulate_outdoor_drying,
+    sunlight_uv,
     upcoming_forecast,
 )
 from .storage import AirDryStore
@@ -589,7 +599,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         ):
             return upcoming_forecast(cached[1], now)
 
-        points = await self._async_request_hourly_forecast(weather_entity)
+        points = await self._async_request_hourly_forecast(weather_entity, now)
         if points:
             self._forecast_cache[weather_entity] = (now, points)
         elif cached is not None and (now - cached[0]) < timedelta(hours=FORECAST_MAX_AGE_HOURS):
@@ -597,7 +607,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         return upcoming_forecast(points, now)
 
     async def _async_request_hourly_forecast(
-        self, weather_entity: str
+        self, weather_entity: str, now: datetime
     ) -> list[HourlyForecastPoint]:
         """Request a new forecast; return an empty list if there is none."""
         # Home Assistant logs a warning for requests to entities that aren't there,
@@ -623,41 +633,65 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         if not isinstance(raw_list, list):
             return []
 
-        entity_attributes = state.attributes
-
         points: list[HourlyForecastPoint] = []
-        for row in raw_list[:48]:
+        for row in raw_list:
             if not isinstance(row, dict):
                 continue
             dt_raw = row.get("datetime")
             dt_obj = dt_util.parse_datetime(str(dt_raw)) if dt_raw else None
             if dt_obj is None:
                 continue
-            temp_c = weather_value(self.hass, entity_attributes, row, "temperature")
-            if temp_c is None:
-                continue
-            points.append(
-                HourlyForecastPoint(
-                    dt=dt_util.as_utc(dt_obj),
-                    temp_c=temp_c,
-                    rh_pct=weather_value(self.hass, entity_attributes, row, "humidity"),
-                    wind_kmh=weather_value(self.hass, entity_attributes, row, "wind_speed") or 0.0,
-                    wind_gust_kmh=weather_value(
-                        self.hass, entity_attributes, row, "wind_gust_speed"
-                    ),
-                    uv_index=weather_value(self.hass, entity_attributes, row, "uv_index"),
-                    condition=str(row.get("condition") or ""),
-                    precipitation_mm=weather_value(
-                        self.hass, entity_attributes, row, "precipitation"
-                    )
-                    or 0.0,
-                    precipitation_probability=weather_value(
-                        self.hass, entity_attributes, row, "precipitation_probability"
-                    )
-                    or 0.0,
-                )
+            condition = str(row.get("condition") or "")
+            point = self._weather_point(state, row, condition, dt_util.as_utc(dt_obj))
+            if point is not None:
+                points.append(point)
+        current = self._weather_point(state, state.attributes, state.state, now)
+        return [
+            replace(
+                point,
+                uv_index=self._sunlight_uv(
+                    point.dt + timedelta(minutes=30),
+                    point.condition,
+                    point.cloud_coverage_pct,
+                    point.uv_index,
+                ),
             )
-        return points
+            for point in hourly_forecast(points, now, current)
+        ]
+
+    def _weather_point(
+        self, weather: State, values: Mapping[str, Any], condition: str, when: datetime
+    ) -> HourlyForecastPoint | None:
+        """Convert current or forecast weather values, or return None without a temperature."""
+
+        def value(key: str) -> float | None:
+            return weather_value(self.hass, weather.attributes, values, key)
+
+        temp_c = value("temperature")
+        if temp_c is None:
+            return None
+        return HourlyForecastPoint(
+            dt=when,
+            temp_c=temp_c,
+            rh_pct=value("humidity"),
+            wind_kmh=value("wind_speed") or 0.0,
+            wind_gust_kmh=value("wind_gust_speed"),
+            uv_index=value("uv_index"),
+            cloud_coverage_pct=value("cloud_coverage"),
+            condition=condition,
+            precipitation_mm=value("precipitation") or 0.0,
+            precipitation_probability=value("precipitation_probability") or 0.0,
+        )
+
+    def _sunlight_uv(
+        self,
+        when: datetime,
+        condition: str,
+        cloud_coverage_pct: float | None,
+        reported_uv: float | None,
+    ) -> float:
+        home = Observer(self.hass.config.latitude, self.hass.config.longitude)
+        return sunlight_uv(elevation(home, when), condition, cloud_coverage_pct, reported_uv)
 
     async def _async_fetch_heating_schedule(
         self, schedule_entity: str | None, now: datetime
@@ -799,18 +833,16 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         condition = cond_primary or cond_fallback
         is_raining = condition in RAIN_CONDITIONS
 
-        sun_state = self.hass.states.get("sun.sun")
-        sun_elev = (
-            float(sun_state.attributes.get("elevation", 0.0))
-            if sun_state and sun_state.attributes.get("elevation") is not None
-            else 0.0
-        )
-        if forecast and forecast[0].uv_index is not None:
-            uv_index = max(0.0, forecast[0].uv_index)
+        if forecast and not condition:
+            uv_index = forecast[0].uv_index or 0.0
         else:
-            uv_index = 2.0 if sun_elev > 15.0 else 0.0
-        if sun_elev <= 0.0 and sun_state is not None:
-            uv_index = 0.0
+            weather_used = weather_id if cond_primary else fallback_id
+            uv_index = self._sunlight_uv(
+                now,
+                condition,
+                self._read_weather(weather_used, "cloud_coverage"),
+                self._read_weather(weather_used, "uv_index"),
+            )
 
         return (
             OutdoorConditions(
@@ -1260,9 +1292,6 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         temp_c = 20.0 if temp_c is None else temp_c
         rh_pct = clamp(55.0 if rh_pct is None else rh_pct, 1.0, 100.0)
 
-        ac_entity = sub.data.get(CONF_AC_ENTITY)
-        ac_state = self.hass.states.get(ac_entity) if ac_entity else None
-        ac_known = ac_state and ac_state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
         # Without outdoor readings assume outdoor air like the room's, which
         # neither favors nor discourages opening a window
         outdoor_air = (
@@ -1278,7 +1307,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             heater_active=self._heater_active(sub, temp_c),
             heating_schedule_on=update.heating_on,
             dehumidifier_active=self._is_on(sub.data.get(CONF_DEHUMIDIFIER_ENTITY)),
-            ac_mode=ac_state.state if ac_known else "off",
+            ac_mode=active_ac_mode(self.hass, sub.data.get(CONF_AC_ENTITY)),
             fan_active=any(map(self._is_on, sub.data.get(CONF_FAN_ENTITIES) or [])),
             manual_boost_active=bool(sub.data.get(CONF_HAS_MANUAL_BOOST))
             and self.store.manual_boosts.get(sub.subentry_id, False),
@@ -1312,14 +1341,25 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             self.hass.states.get(entity_id) for entity_id in sub.data.get(CONF_HEATER_ENTITIES) or []
         ]
         return [
-            (state.state, climate_to_celsius(self.hass, state.attributes.get("temperature")))
+            (
+                state.state,
+                climate_to_celsius(
+                    self.hass,
+                    _first_not_none(
+                        state.attributes.get("temperature"),
+                        # Thermostats that heat and cool can have a range instead
+                        state.attributes.get("target_temp_low"),
+                    ),
+                ),
+            )
             for state in states
             if state is not None and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
         ]
 
     def _heater_active(self, sub: ConfigSubentry, room_temp_c: float) -> bool:
         return any(
-            mode in ("heat", "auto") and (target is None or target >= room_temp_c + 0.5)
+            mode in (HVACMode.HEAT, HVACMode.AUTO, HVACMode.HEAT_COOL)
+            and (target is None or target >= room_temp_c + 0.5)
             for mode, target in self._heater_targets(sub)
         )
 

@@ -14,7 +14,7 @@ Zero external Python dependencies. Configured entirely from the Home Assistant U
 
 - **Multi-load tracking:** start one or multiple independent loads (even inside the **same** zone, e.g., two racks on a terrace), move any load between zones while keeping accumulated progress and delivered effort, and close loads individually.
 - **Physics-based estimates:** Magnus-Tetens saturation vapor pressure, **Stull (2011) wet-bulb depression**, temperature-diffusivity adjustment, **vapor pressure deficit (VPD)**, **absolute humidity (g/m³)**, dew point, and a **two-phase drying curve** (constant-rate `0–70%` plus falling-rate `70–100%`).
-- **48-hour outdoor simulation:** combines your local outdoor sensors (exponential bias correction with a persistent microclimate floor) with cached hourly `weather.get_forecasts`, tuned wind scaling (`v^0.75`), sun exposure, rain gate, wind gust warnings, and sunset checks. Loads that need longer continue at the average rate of those 48 hours.
+- **48-hour outdoor simulation:** combines your local outdoor sensors (exponential bias correction with a persistent microclimate floor) with cached hourly `weather.get_forecasts`, tuned wind scaling (`v^0.75`), sun strength by its height and the clouds, sun exposure, rain gate, wind gust warnings, and sunset checks. Loads that need longer continue at the average rate of those 48 hours.
 - **Smart indoor advice:** compares **indoor vs. outdoor absolute humidity** (not misleading relative humidity) before advising whether to open or close windows, detects window + radiator waste, warns when heating needs ventilation, flags mold risk, and prioritizes equipment by efficiency (dehumidifier, circulation fan, AC `dry` only when `T >= 21 °C` and `RH >= 60%`, or AC `heat` / heating adjustments).
 - **Device-linked actions:** one-tap `airdry.apply_recommended_action` triggers your linked AC, radiator, fan, dehumidifier, or manual boost switch.
 - **Censoring-safe auto-calibration:** per-zone manual speed factor (`0.5–2.0`, default `1.0`) combined with optional finish-time feedback (`just_right`, `already_dry`, `still_damp`). Checking late (`already_dry`) **never** slows the model down. Loads that did more than 20% of their drying in another zone do not change the factor.
@@ -47,7 +47,7 @@ Requires Home Assistant 2025.6 or later.
 
 ### 1. Hub setup
 
-- **Primary weather entity** (required): choose one with hourly forecasts. Without them, AirDry assumes that the current weather won't change and can't warn you about coming rain.
+- **Primary weather entity** (required): choose one with hourly forecasts. A forecast every 3 hours, as in OpenWeatherMap's free plan, works too. Without them, AirDry assumes that the current weather won't change and can't warn you about coming rain.
 - **Fallback weather entity** (optional).
 - **Outdoor temperature & humidity sensors** (optional): override the weather entity for outdoor absolute humidity calculations.
 - **Central heating schedule or binary sensor** (optional): prevents AirDry from suggesting raising radiators outside heating hours.

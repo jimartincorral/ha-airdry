@@ -672,5 +672,94 @@ class TestOutdoorSimulation(unittest.TestCase):
         self.assertEqual(d["time_remaining_boost_hours"], alt.time_remaining_boost_hours)
 
 
+class TestSunlight(unittest.TestCase):
+    """The sun counts for what gets through the clouds."""
+
+    def test_height_of_the_sun(self) -> None:
+        self.assertEqual(physics.sunlight_uv(-5.0, "sunny"), 0.0)
+        # Noon in Madrid in December and June
+        self.assertAlmostEqual(physics.sunlight_uv(26.0, "sunny"), 1.7, delta=0.1)
+        self.assertAlmostEqual(physics.sunlight_uv(73.0, "sunny"), 11.2, delta=0.1)
+
+    def test_clouds(self) -> None:
+        by_condition = [
+            physics.sunlight_uv(60.0, condition)
+            for condition in ("sunny", "partlycloudy", "cloudy", "fog", "rainy")
+        ]
+        self.assertEqual(by_condition, sorted(by_condition, reverse=True))
+        self.assertEqual(len(set(by_condition)), 5)
+
+        clear = physics.sunlight_uv(60.0, "sunny")
+        overcast = physics.sunlight_uv(60.0, "cloudy", cloud_coverage_pct=100.0)
+        half = physics.sunlight_uv(60.0, "cloudy", cloud_coverage_pct=50.0)
+        self.assertAlmostEqual(overcast / clear, 0.25, delta=0.01)
+        self.assertAlmostEqual(half / clear, 0.93, delta=0.01)
+
+    def test_reported_uv_of_a_clear_sky_does_not_hide_the_clouds(self) -> None:
+        expected = physics.sunlight_uv(60.0, "cloudy")
+        self.assertEqual(physics.sunlight_uv(60.0, "cloudy", reported_uv=8.0), expected)
+        # A provider that already counts the clouds knows best
+        self.assertEqual(physics.sunlight_uv(60.0, "cloudy", reported_uv=1.0), 1.0)
+
+
+class TestHourlyForecast(unittest.TestCase):
+    """Forecasts with a point every few hours are filled in."""
+
+    now = datetime(2026, 6, 1, 10, 30, tzinfo=UTC)
+
+    def _point(self, hour: int, temp_c: float = 20.0, **values: object) -> object:
+        start = datetime(2026, 6, 1, tzinfo=UTC)
+        return physics.HourlyForecastPoint(
+            dt=start + timedelta(hours=hour), temp_c=temp_c, **values
+        )
+
+    def test_hourly_points_stay_as_they_are(self) -> None:
+        points = [self._point(hour, 10.0 + hour, uv_index=2.0) for hour in range(10, 40)]
+        self.assertEqual(physics.hourly_forecast(points, self.now), points)
+
+    def test_three_hourly_points(self) -> None:
+        points = [
+            self._point(9, 10.0, rh_pct=80.0),
+            self._point(12, 16.0, rh_pct=50.0, condition="rainy", precipitation_mm=3.0),
+            self._point(15, 16.0),
+        ]
+        hourly = physics.hourly_forecast(points, self.now)
+
+        self.assertEqual([point.dt.hour for point in hourly], [9, 10, 11, 12, 13, 14, 15])
+        self.assertEqual([round(point.temp_c) for point in hourly], [10, 12, 14, 16, 16, 16, 16])
+        self.assertEqual([point.rh_pct for point in hourly[:4]], [80.0, 70.0, 60.0, 50.0])
+        rainy = [point.dt.hour for point in hourly if point.precipitation_mm]
+        self.assertEqual(rainy, [12, 13, 14])
+
+    def test_current_weather_covers_the_time_until_the_first_point(self) -> None:
+        points = [self._point(12, 16.0, condition="rainy"), self._point(15, 16.0)]
+        current = self._point(0, 10.0, condition="cloudy")
+        hourly = physics.hourly_forecast(points, self.now, current)
+
+        self.assertEqual([point.dt.hour for point in hourly[:3]], [10, 11, 12])
+        self.assertEqual([point.temp_c for point in hourly[:3]], [10.0, 13.0, 16.0])
+        self.assertEqual([p.condition for p in hourly[:3]], ["cloudy", "cloudy", "rainy"])
+
+    def test_first_point_covers_the_time_before_it_without_current_weather(self) -> None:
+        rain = {"condition": "rainy", "precipitation_mm": 2.0, "precipitation_probability": 90.0}
+        hourly = physics.hourly_forecast([self._point(13, 16.0, **rain)], self.now)
+
+        self.assertEqual([point.dt.hour for point in hourly], [10, 11, 12, 13])
+        self.assertEqual({point.temp_c for point in hourly}, {16.0})
+        self.assertEqual([p.condition for p in hourly], ["", "", "", "rainy"])
+        self.assertEqual([p.precipitation_mm for p in hourly], [0.0, 0.0, 0.0, 2.0])
+        self.assertEqual([p.precipitation_probability for p in hourly], [0.0, 0.0, 0.0, 90.0])
+
+    def test_past_points_do_not_shorten_the_forecast(self) -> None:
+        points = [self._point(hour) for hour in range(-38, 120)]
+        hourly = physics.hourly_forecast(points, self.now)
+        self.assertEqual(hourly[0].dt.hour, 10)
+        self.assertGreaterEqual(hourly[-1].dt - self.now, timedelta(hours=48))
+
+    def test_old_forecast(self) -> None:
+        self.assertEqual(physics.hourly_forecast([self._point(8)], self.now), [])
+        self.assertEqual(physics.hourly_forecast([], self.now, self._point(10)), [])
+
+
 if __name__ == "__main__":
     unittest.main()

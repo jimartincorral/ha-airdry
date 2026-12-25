@@ -39,7 +39,11 @@ class FakeWeather:
         self.wind_speed: float = 10.0
         self.precipitation: float = 0.0
         self.units: dict[str, str] = {}
+        self.uv_index: float | None = None
+        self.cloud_coverage: float | None = None
+        self.sky = "cloudy"  # Forecast condition of hours without rain
         self.rain_hours: set[int] = set()
+        self.forecast_hours = range(48)
         self.forecast_available = True
         self.hourly = True
 
@@ -47,32 +51,39 @@ class FakeWeather:
         """Publish the entity state with the current readings."""
         feature = WeatherEntityFeature.FORECAST_HOURLY if self.hourly else 0
         attrs: dict[str, Any] = {"supported_features": int(feature)}
-        if condition != "unavailable":
+        if condition not in ("unavailable", "unknown"):
             attrs |= {
                 "temperature": self.temperature,
                 "wind_speed": self.wind_speed,
                 **self.units,
             }
-            if self.humidity is not None:
-                attrs["humidity"] = self.humidity
+            attrs |= self._optional_values()
         self.hass.states.async_set(self.entity_id, condition, attrs)
 
+    def _optional_values(self) -> dict[str, float]:
+        """Return the values that not all weather providers have."""
+        values = {
+            "humidity": self.humidity,
+            "uv_index": self.uv_index,
+            "cloud_coverage": self.cloud_coverage,
+        }
+        return {key: value for key, value in values.items() if value is not None}
+
     def forecast(self) -> list[dict[str, Any]]:
-        """Return 48 hourly rows starting at the current hour."""
+        """Return a row for each of the forecast hours, counted from the current hour."""
         start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
         rows = []
-        for hour in range(48):
+        for hour in self.forecast_hours:
             rain = hour in self.rain_hours
             row: dict[str, Any] = {
                 "datetime": (start + timedelta(hours=hour)).isoformat(),
                 "temperature": self.temperature,
                 "wind_speed": self.wind_speed,
-                "condition": "rainy" if rain else "cloudy",
+                "condition": "rainy" if rain else self.sky,
                 "precipitation": 2.0 if rain else self.precipitation,
                 "precipitation_probability": 90 if rain else 0,
+                **self._optional_values(),
             }
-            if self.humidity is not None:
-                row["humidity"] = self.humidity
             rows.append(row)
         return rows
 
