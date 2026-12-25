@@ -6,11 +6,13 @@ from collections.abc import Iterable
 from typing import Any
 
 from homeassistant.components.climate import (
+    ATTR_HVAC_ACTION,
     ATTR_HVAC_MODES,
     ClimateEntityFeature,
+    HVACAction,
     HVACMode,
 )
-from homeassistant.const import ATTR_SUPPORTED_FEATURES, STATE_UNAVAILABLE
+from homeassistant.const import ATTR_SUPPORTED_FEATURES, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State
 
 from .advisor import RecommendedAction
@@ -24,6 +26,33 @@ from .const import (
 )
 from .errors import action_error
 from .units import celsius_to_climate
+
+# What an AC that picks its own mode is doing -> the mode that does the same
+_ACTION_MODES: dict[str, HVACMode] = {
+    HVACAction.COOLING: HVACMode.COOL,
+    HVACAction.DEFROSTING: HVACMode.HEAT,
+    HVACAction.DRYING: HVACMode.DRY,
+    HVACAction.FAN: HVACMode.FAN_ONLY,
+    HVACAction.HEATING: HVACMode.HEAT,
+    HVACAction.IDLE: HVACMode.OFF,
+    HVACAction.OFF: HVACMode.OFF,
+    HVACAction.PREHEATING: HVACMode.HEAT,
+}
+
+
+def active_ac_mode(hass: HomeAssistant, entity_id: str | None) -> str:
+    """Return the mode an AC is running in, or "off" if it isn't running.
+
+    An AC that picks its own mode counts as doing what it reports, or as cooling or
+    heating if it reports nothing.
+    """
+    state = hass.states.get(entity_id) if entity_id else None
+    if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+        return HVACMode.OFF.value
+    if state.state not in (HVACMode.AUTO, HVACMode.HEAT_COOL):
+        return state.state
+    action = state.attributes.get(ATTR_HVAC_ACTION)
+    return _ACTION_MODES.get(action, HVACMode.HEAT_COOL).value
 
 
 def first_available(hass: HomeAssistant, entity_ids: Iterable[str | None]) -> str | None:

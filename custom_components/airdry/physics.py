@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, tzinfo
 from typing import Any, NamedTuple
 
 from .const import (
+    CONDITION_SUN_FACTORS,
     DEFAULT_CALIBRATION_FACTOR,
     DEFAULT_RAIN_PROB_THRESHOLD,
+    DEFAULT_SUN_FACTOR,
     DRY_LOAD_RAIN_LOOKAHEAD_HOURS,
     FEEDBACK_ALREADY_DRY,
     FEEDBACK_JUST_RIGHT,
     FEEDBACK_NONE,
     FEEDBACK_OPTIONS,
     FEEDBACK_STILL_DAMP,
+    FORECAST_MAX_AGE_HOURS,
     LOAD_FACTORS,
     LOAD_NORMAL,
     MAX_AUTO_CALIBRATION_FACTOR,
@@ -58,6 +61,17 @@ _MIN_WBD_OUTDOOR = 0.3
 _MIN_DRY_RATE = 0.8
 _REWET_RATE_PCT_H = 12.0
 
+_HOUR = timedelta(hours=1)
+# Forecast values that change steadily from one point to the next
+_GRADUAL_FORECAST_FIELDS = (
+    "temp_c",
+    "rh_pct",
+    "wind_kmh",
+    "wind_gust_kmh",
+    "uv_index",
+    "cloud_coverage_pct",
+)
+
 
 @dataclass(frozen=True, slots=True)
 class Psychrometrics:
@@ -84,6 +98,7 @@ class HourlyForecastPoint:
     wind_kmh: float = 0.0
     wind_gust_kmh: float | None = None
     uv_index: float | None = None
+    cloud_coverage_pct: float | None = None
     condition: str = ""
     precipitation_mm: float = 0.0
     precipitation_probability: float = 0.0
@@ -342,12 +357,27 @@ def compute_outdoor_rate(
     return max(_MIN_DRY_RATE, (base + solar) * cal)
 
 
-def _solar_from_condition(condition: str) -> float:
-    if condition == "sunny":
-        return 2.0
-    if condition == "partlycloudy":
-        return 1.0
-    return 0.0
+def sunlight_uv(
+    sun_elevation: float,
+    condition: str,
+    cloud_coverage_pct: float | None = None,
+    reported_uv: float | None = None,
+) -> float:
+    """Return the UV index that gets through the clouds, as a measure of the sun's strength.
+
+    It is worked out from the height of the sun, because some weather providers report no
+    UV index, and others, such as Met.no, that of a clear sky. A lower reported one counts.
+    """
+    if sun_elevation <= 0.0:
+        return 0.0
+    # Clear sky: Madronich (2007). Clouds: Kasten and Czeplak (1980).
+    clear_sky_uv = 12.5 * math.sin(math.radians(sun_elevation)) ** 2.42
+    if cloud_coverage_pct is not None:
+        sun_factor = 1.0 - 0.75 * (clamp(cloud_coverage_pct, 0.0, 100.0) / 100.0) ** 3.4
+    else:
+        sun_factor = CONDITION_SUN_FACTORS.get(condition, DEFAULT_SUN_FACTOR)
+    uv_index = clear_sky_uv * sun_factor
+    return uv_index if reported_uv is None else clamp(reported_uv, 0.0, uv_index)
 
 
 def upcoming_forecast(
@@ -361,6 +391,61 @@ def upcoming_forecast(
     if start == len(forecast) - 1 and forecast[start].dt <= now_dt - timedelta(hours=1):
         return []
     return forecast[start:]
+
+
+def hourly_forecast(
+    points: Iterable[HourlyForecastPoint],
+    now_dt: datetime,
+    current: HourlyForecastPoint | None = None,
+) -> list[HourlyForecastPoint]:
+    """Return a forecast point for each hour, from the one that covers now_dt.
+
+    Some weather providers only forecast every few hours. Between two of their points,
+    measurements change steadily, and the condition and rain stay those of the first one.
+    If the first point is hours away, the current weather covers the time until then, or
+    that point without its rain if there are no current readings.
+    """
+    upcoming = upcoming_forecast(sorted(points, key=lambda point: point.dt), now_dt)
+    if not upcoming:
+        return []
+    first = upcoming[0]
+    wait_h = math.ceil((first.dt - now_dt) / _HOUR)
+    if wait_h > 1:
+        upcoming.insert(0, replace(current or _without_rain(first), dt=first.dt - wait_h * _HOUR))
+
+    hourly: list[HourlyForecastPoint] = []
+    for point, following in itertools.pairwise(upcoming):
+        gap_h = (following.dt - point.dt) / _HOUR
+        hourly.append(point)
+        hourly.extend(
+            _forecast_between(point, following, hours, gap_h)
+            for hours in range(1, math.ceil(gap_h))
+        )
+    hourly.append(upcoming[-1])
+    # A forecast is used for hours after its last update, and still covers the simulation then
+    return hourly[: MAX_SIMULATION_HOURS + FORECAST_MAX_AGE_HOURS + 1]
+
+
+def _without_rain(point: HourlyForecastPoint) -> HourlyForecastPoint:
+    return replace(
+        point,
+        condition="" if point.condition in RAIN_CONDITIONS else point.condition,
+        precipitation_mm=0.0,
+        precipitation_probability=0.0,
+    )
+
+
+def _forecast_between(
+    point: HourlyForecastPoint, following: HourlyForecastPoint, hours: int, gap_h: float
+) -> HourlyForecastPoint:
+    """Return the forecast some hours after a point."""
+    changes = {
+        name: start + (end - start) * hours / gap_h
+        for name in _GRADUAL_FORECAST_FIELDS
+        if (start := getattr(point, name)) is not None
+        and (end := getattr(following, name)) is not None
+    }
+    return replace(point, dt=point.dt + hours * _HOUR, **changes)
 
 
 def _align_forecast_to_now(
@@ -546,11 +631,7 @@ def _outdoor_steps(
                     temp_c=point.temp_c + bias_t * weight,
                     rh_pct=clamp(rh_base + bias_rh * weight, 10.0, 100.0),
                     wind_kmh=wind,
-                    uv_index=(
-                        max(0.0, point.uv_index)
-                        if point.uv_index is not None
-                        else _solar_from_condition(point.condition)
-                    ),
+                    uv_index=point.uv_index or 0.0,
                     is_raining=is_rain,
                 ),
                 is_rain=is_rain,

@@ -124,6 +124,51 @@ async def test_raise_the_heating(
     ]
 
 
+@pytest.mark.parametrize(
+    ("mode", "hvac_action", "same_as"),
+    [
+        ("auto", "drying", "dry"),
+        ("auto", "cooling", "cool"),
+        ("auto", "idle", "off"),
+        ("auto", None, "cool"),
+        ("heat_cool", "heating", "heat"),
+        ("heat_cool", "idle", "off"),
+    ],
+)
+async def test_ac_that_picks_its_own_mode(
+    hass: HomeAssistant, weather: FakeWeather, mode: str, hvac_action: str | None, same_as: str
+) -> None:
+    """It counts as doing what it reports."""
+    rates = []
+    for state, attrs in ((mode, {"hvac_action": hvac_action}), (same_as, {})):
+        _climate(hass, "climate.ac", state, "off", "cool", "dry", "heat", mode, **attrs)
+        entry, *_ = await _advice(hass, HEATED, ac_entity="climate.ac")
+        rates.append(zone_data(entry, "Laundry").rate_pct_h)
+        assert await hass.config_entries.async_remove(entry.entry_id)
+    assert rates[0] == rates[1]
+
+
+@pytest.mark.parametrize(("target_temp_low", "heating"), [(23, True), (18, False)])
+async def test_thermostat_with_a_temperature_range(
+    hass: HomeAssistant, weather: FakeWeather, target_temp_low: float, heating: bool
+) -> None:
+    rates = []
+    for mode in ("heat_cool", "off"):
+        _climate(
+            hass,
+            "climate.home",
+            mode,
+            "off",
+            "heat_cool",
+            target_temp_low=target_temp_low,
+            target_temp_high=26,
+        )
+        entry, *_ = await _advice(hass, HEATED, heater_entities=["climate.home"])
+        rates.append(zone_data(entry, "Laundry").rate_pct_h)
+        assert await hass.config_entries.async_remove(entry.entry_id)
+    assert (rates[0] > rates[1]) is heating
+
+
 async def test_heating_without_a_target_temperature(
     hass: HomeAssistant, weather: FakeWeather
 ) -> None:

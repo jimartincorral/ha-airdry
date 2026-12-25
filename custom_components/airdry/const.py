@@ -94,6 +94,21 @@ RAIN_CONDITIONS: frozenset[str] = frozenset(
     }
 )
 
+# Share of the sun's heat that reaches the laundry in each weather condition, for
+# weather providers that don't report the cloud coverage
+CONDITION_SUN_FACTORS: dict[str, float] = {
+    "sunny": 1.00,
+    "clear-night": 1.00,
+    "partlycloudy": 0.85,
+    "windy": 0.85,
+    "cloudy": 0.35,
+    "windy-variant": 0.35,
+    "fog": 0.25,
+    "lightning": 0.20,
+    **dict.fromkeys(RAIN_CONDITIONS, 0.20),
+}
+DEFAULT_SUN_FACTOR = 0.50
+
 # Structured advice codes (translated via translations/*.json)
 ADVICE_OPTIMAL_CONDITIONS = "optimal_conditions"
 ADVICE_GOOD_CONDITIONS = "good_conditions"
