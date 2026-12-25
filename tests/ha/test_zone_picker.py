@@ -44,6 +44,8 @@ async def test_actions_accept_devices(hass: HomeAssistant, weather: FakeWeather)
     assert zone_data(entry, "Laundry").sessions[0].label == "Towels"
     evaluated = await _call(hass, "evaluate", zone=laundry)
     assert evaluated["name"] == "Laundry"
+    kept = await _call(hass, "keep_drying", zone=laundry)
+    assert kept["session"]["label"] == "Towels"
     await _call(hass, "reset_calibration", zone=laundry)
     closed = await _call(hass, "finish_drying", zone=laundry)
     assert closed["zone_name"] == "Laundry"
@@ -86,6 +88,7 @@ async def test_errors_name_the_zone(hass: HomeAssistant, weather: FakeWeather) -
         return error.value.translation_key, error.value.translation_placeholders["zone"]
 
     assert await fails("finish_drying", zone=terrace) == ("no_active_load", "Terrace")
+    assert await fails("keep_drying", zone=terrace) == ("no_active_load", "Terrace")
     for _ in range(MAX_SESSIONS_PER_ZONE):
         started = await _call(hass, "start_drying", zone=terrace)
     assert await fails("start_drying", zone=terrace) == ("too_many_loads", "Terrace")
@@ -125,7 +128,7 @@ async def test_lists_offer_the_zones(hass: HomeAssistant, weather: FakeWeather) 
         for name, field in service["fields"].items()
         if name in ("zone", "from_zone", "to_zone")
     ]
-    assert len(fields) == 8
+    assert len(fields) == 9
     blueprint = (BLUEPRINTS / "mobile_app_drying_flow.yaml").read_text(encoding="utf-8")
     assert blueprint.count(f"model: {MODEL_ZONE}") == 3
     for field in fields:

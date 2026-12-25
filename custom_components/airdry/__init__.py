@@ -30,6 +30,7 @@ from .const import (
     SERVICE_APPLY_RECOMMENDED_ACTION,
     SERVICE_EVALUATE,
     SERVICE_FINISH_DRYING,
+    SERVICE_KEEP_DRYING,
     SERVICE_MOVE_DRYING,
     SERVICE_RESET_CALIBRATION,
     SERVICE_START_DRYING,
@@ -77,6 +78,13 @@ _SERVICE_FINISH_SCHEMA = vol.Schema(
         vol.Optional(ATTR_ZONE): cv.string,
         vol.Optional(ATTR_SESSION_ID): cv.string,
         vol.Optional(ATTR_FEEDBACK, default=FEEDBACK_NONE): vol.In(FEEDBACK_OPTIONS),
+        vol.Optional(ATTR_ENTRY_ID): cv.string,
+    }
+)
+_SERVICE_KEEP_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ZONE): cv.string,
+        vol.Optional(ATTR_SESSION_ID): cv.string,
         vol.Optional(ATTR_ENTRY_ID): cv.string,
     }
 )
@@ -219,6 +227,17 @@ async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
             feedback=call.data.get(ATTR_FEEDBACK, FEEDBACK_NONE),
         )
 
+    async def _handle_keep(call: ServiceCall) -> ServiceResponse:
+        zone_ref = call.data.get(ATTR_ZONE)
+        session_id = call.data.get(ATTR_SESSION_ID)
+        coord = _resolve_coordinator(
+            hass,
+            call.data.get(ATTR_ENTRY_ID),
+            zone_ref=zone_ref,
+            session_id=session_id,
+        )
+        return await coord.async_keep_drying(zone_id=zone_ref, session_id=session_id)
+
     async def _handle_update_load(call: ServiceCall) -> ServiceResponse:
         zone_ref = call.data.get(ATTR_ZONE)
         session_id = call.data.get(ATTR_SESSION_ID)
@@ -282,6 +301,14 @@ async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
             SERVICE_FINISH_DRYING,
             _handle_finish,
             schema=_SERVICE_FINISH_SCHEMA,
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+    if not hass.services.has_service(DOMAIN, SERVICE_KEEP_DRYING):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_KEEP_DRYING,
+            _handle_keep,
+            schema=_SERVICE_KEEP_SCHEMA,
             supports_response=SupportsResponse.OPTIONAL,
         )
     if not hass.services.has_service(DOMAIN, SERVICE_UPDATE_LOAD):

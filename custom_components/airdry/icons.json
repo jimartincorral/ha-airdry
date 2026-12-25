@@ -9,6 +9,9 @@
     "finish_drying": {
       "service": "mdi:check-circle-outline"
     },
+    "keep_drying": {
+      "service": "mdi:water-outline"
+    },
     "update_load": {
       "service": "mdi:pencil"
     },

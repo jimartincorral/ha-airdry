@@ -392,7 +392,25 @@
         },
         "feedback": {
           "name": "Estado al recogerla",
-          "description": "Cómo estaba de seca. Elige «Ya estaba seca» si la revisaste tarde: nunca hace más lento el modelo."
+          "description": "Cómo estaba de seca. Elige «Ya estaba seca» si la revisaste tarde: nunca hace más lento el modelo. Si sigue húmeda y la dejas tendida, usa la acción «Seguir secando»."
+        },
+        "entry_id": {
+          "name": "Hub",
+          "description": "El hub de AirDry, si tienes varios. No hace falta si eliges una zona o indicas el ID de sesión."
+        }
+      }
+    },
+    "keep_drying": {
+      "name": "Seguir secando",
+      "description": "Indica que una carga sigue húmeda cuando ya debería estar seca. Se queda abierta con la estimación corregida, y AirDry aprende que su zona seca más despacio.",
+      "fields": {
+        "zone": {
+          "name": "Zona",
+          "description": "Dónde está la carga. No hace falta si indicas el ID de sesión. En YAML también puedes escribir el nombre de la zona."
+        },
+        "session_id": {
+          "name": "ID de sesión",
+          "description": "Carga que sigue húmeda. Si no lo indicas, es la más avanzada de la zona."
         },
         "entry_id": {
           "name": "Hub",

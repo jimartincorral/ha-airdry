@@ -392,7 +392,25 @@
         },
         "feedback": {
           "name": "Dryness feedback",
-          "description": "Optional feedback for censoring-safe calibration. Choose \"Already dry\" when you checked late (never slows the model down)."
+          "description": "Optional feedback for censoring-safe calibration. Choose \"Already dry\" when you checked late (never slows the model down). If a damp load stays up, use the \"Keep drying\" action instead."
+        },
+        "entry_id": {
+          "name": "Hub",
+          "description": "The AirDry hub, if you have several. Not needed when you pick a zone or give a session ID."
+        }
+      }
+    },
+    "keep_drying": {
+      "name": "Keep drying",
+      "description": "Tell AirDry that a load is still damp when it should be dry. The load stays open with a corrected estimate, and AirDry learns that its zone dries slower.",
+      "fields": {
+        "zone": {
+          "name": "Zone",
+          "description": "Where the load is. Not needed if you give the session ID. In YAML you can also write the zone's name."
+        },
+        "session_id": {
+          "name": "Session ID",
+          "description": "The load that is still damp. Defaults to the load with the highest progress in the zone."
         },
         "entry_id": {
           "name": "Hub",
