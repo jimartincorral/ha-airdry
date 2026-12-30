@@ -50,6 +50,7 @@
         "title": "Opciones de AirDry",
         "data": {
           "default_load_type": "Tipo de carga por defecto",
+          "default_spin_speed": "Velocidad de centrifugado por defecto",
           "update_interval": "Intervalo de actualización",
           "rain_prob_threshold": "Umbral de probabilidad de lluvia",
           "wind_gust_threshold": "Umbral de aviso de rachas de viento",
@@ -58,6 +59,7 @@
         },
         "data_description": {
           "default_load_type": "Se usa en cada zona hasta que elijas otro tipo en ella.",
+          "default_spin_speed": "A qué velocidad suele centrifugar tu lavadora. Cuanto más lento centrifuga, más mojada sale la ropa y más tarda en secarse.",
           "update_interval": "AirDry también se actualiza poco después de que cambie un sensor.",
           "rain_prob_threshold": "AirDry cuenta con que lloverá a partir de esta probabilidad. Bájala para recibir más avisos de lluvia.",
           "wind_gust_threshold": "AirDry te avisa de que sujetes la ropa a partir de esta velocidad del viento.",
@@ -192,6 +194,13 @@
         "delicate": "Delicada"
       }
     },
+    "load_size": {
+      "options": {
+        "small": "Pequeña (2 kg)",
+        "medium": "Mediana (4 kg)",
+        "large": "Grande (6 kg)"
+      }
+    },
     "wind_exposure": {
       "options": {
         "exposed": "Expuesto",
@@ -233,6 +242,9 @@
       },
       "active_sessions": {
         "name": "Sesiones activas"
+      },
+      "best_time_to_hang": {
+        "name": "Mejor momento para tender"
       },
       "status": {
         "name": "Estado",
@@ -291,9 +303,15 @@
       },
       "absolute_humidity": {
         "name": "Humedad absoluta"
+      },
+      "estimate_accuracy": {
+        "name": "Precisión de las estimaciones"
       }
     },
     "binary_sensor": {
+      "good_time_to_hang": {
+        "name": "Buen momento para tender"
+      },
       "drying_active": {
         "name": "Secado activo"
       },
@@ -312,6 +330,14 @@
           "normal": "Normal",
           "heavy": "Gruesa / Toallas",
           "delicate": "Delicada"
+        }
+      },
+      "load_size": {
+        "name": "Tamaño de la carga",
+        "state": {
+          "small": "Pequeña (2 kg)",
+          "medium": "Mediana (4 kg)",
+          "large": "Grande (6 kg)"
         }
       }
     },
@@ -341,6 +367,14 @@
         "load_type": {
           "name": "Tipo de carga",
           "description": "Grosor de la carga. Si no lo indicas, se usa el seleccionado en la zona."
+        },
+        "load_size": {
+          "name": "Tamaño de la carga",
+          "description": "Cuánta ropa es, en peso seco. Una carga grande humedece más la habitación, y por eso tarda más en interior. Si no lo indicas, se usa el tamaño seleccionado en la zona."
+        },
+        "spin_speed": {
+          "name": "Velocidad de centrifugado",
+          "description": "A qué velocidad ha centrifugado la lavadora esta carga. Si no la indicas, se usa la de las opciones del hub."
         },
         "initial_progress": {
           "name": "Progreso inicial",
@@ -424,7 +458,7 @@
     },
     "update_load": {
       "name": "Corregir carga",
-      "description": "Corrige el tipo o la etiqueta de una carga activa. El progreso se recalcula para el nuevo tipo.",
+      "description": "Corrige el tipo, el tamaño, el centrifugado o la etiqueta de una carga activa. El progreso se recalcula.",
       "fields": {
         "zone": {
           "name": "Zona",
@@ -438,6 +472,14 @@
           "name": "Tipo de carga",
           "description": "El tipo real de la carga."
         },
+        "load_size": {
+          "name": "Tamaño de la carga",
+          "description": "Cuánta ropa es en realidad."
+        },
+        "spin_speed": {
+          "name": "Velocidad de centrifugado",
+          "description": "A qué velocidad la ha centrifugado la lavadora en realidad."
+        },
         "label": {
           "name": "Etiqueta de la carga",
           "description": "Nueva etiqueta. Deja el texto vacío para quitarla."
@@ -445,6 +487,20 @@
         "entry_id": {
           "name": "Hub",
           "description": "El hub de AirDry, si tienes varios. No hace falta si eliges una zona o indicas el ID de sesión."
+        }
+      }
+    },
+    "get_history": {
+      "name": "Ver historial de cargas",
+      "description": "Devuelve las últimas cargas terminadas con su tiempo de secado estimado y real, y lo precisas que son las estimaciones de cada zona.",
+      "fields": {
+        "zone": {
+          "name": "Zona",
+          "description": "Déjalo vacío para ver las cargas de todas las zonas de todos los hubs. En YAML también puedes escribir el nombre de la zona."
+        },
+        "entry_id": {
+          "name": "Hub",
+          "description": "El hub de AirDry, si tienes varios y solo quieres uno."
         }
       }
     },

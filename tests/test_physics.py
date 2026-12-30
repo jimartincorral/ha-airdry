@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from tests._loader import load_airdry_modules
 
@@ -60,13 +61,13 @@ class TestTwoPhaseCurve(unittest.TestCase):
         cond = physics.IndoorConditions(temp_c=20.0, rh_pct=55.0, outdoor_ah_gm3=6.0)
         rate = physics.compute_indoor_rate(cond)
         h_start = physics.hours_at_rate(physics.TOTAL_EFFECTIVE_UNITS, rate)
-        p_after = physics.advance_progress(0.0, rate, const.LOAD_NORMAL, 60.0)
+        p_after = physics.advance_progress(0.0, rate, const.LOAD_FACTORS[const.LOAD_NORMAL], 60.0)
         h_after = physics.hours_at_rate(physics.remaining_effective_units(p_after), rate)
         self.assertAlmostEqual(h_start - h_after, 1.0, places=6)
 
     def test_last_phase_advances_fewer_pct_points_than_first(self) -> None:
-        gain_early = physics.advance_progress(20.0, 15.0, const.LOAD_NORMAL, 30.0) - 20.0
-        gain_late = physics.advance_progress(85.0, 15.0, const.LOAD_NORMAL, 30.0) - 85.0
+        gain_early = physics.advance_progress(20.0, 15.0, const.LOAD_FACTORS[const.LOAD_NORMAL], 30.0) - 20.0
+        gain_late = physics.advance_progress(85.0, 15.0, const.LOAD_FACTORS[const.LOAD_NORMAL], 30.0) - 85.0
         self.assertLess(gain_late, gain_early)
 
 
@@ -111,14 +112,13 @@ class TestRoomHumidity(unittest.TestCase):
     now = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
     room = physics.IndoorConditions(temp_c=20.0, rh_pct=50.0, outdoor_ah_gm3=6.0)
 
-    def _hours(self, cond: object, *loads: tuple[float, str], **values: object) -> float:
+    def _hours(self, cond: object, *loads: object, **values: object) -> float:
         """Return how long the first of the loads takes."""
-        loads = loads or ((0.0, const.LOAD_NORMAL),)
-        progress, load_type = loads[0]
+        loads = loads or (physics.Load(),)
         schedule = physics.build_indoor_schedule_from_conditions(
             cond=cond, calibration_factor=1.0, now_dt=self.now, loads=loads, **values
         )
-        units = physics.remaining_effective_units(progress) * physics.load_factor_for(load_type)
+        units = physics.remaining_effective_units(loads[0].progress_pct) * loads[0].factor
         return physics.estimate_indoor_schedule_hours(units, schedule)
 
     def test_closed_room_takes_longer_than_its_air_now_suggests(self) -> None:
@@ -152,11 +152,23 @@ class TestRoomHumidity(unittest.TestCase):
         self.assertLess(ac_dry, dehumidifier)
 
     def test_other_loads(self) -> None:
-        normal = (0.0, const.LOAD_NORMAL)
+        normal = physics.Load()
         alone = self._hours(self.room, normal)
         self.assertGreater(self._hours(self.room, normal, normal), alone * 1.3)
         # Loads that are dry already don't add water
-        self.assertAlmostEqual(self._hours(self.room, normal, (100.0, const.LOAD_HEAVY)), alone)
+        self.assertAlmostEqual(self._hours(self.room, normal, physics.Load(100.0, 1.55)), alone)
+
+    def test_bigger_loads_make_the_room_more_humid(self) -> None:
+        hours = [
+            self._hours(self.room, physics.Load(size=const.LOAD_SIZE_FACTORS[size]))
+            for size in const.LOAD_SIZES
+        ]
+        self.assertEqual(hours, sorted(hours))
+        self.assertEqual(hours[1], self._hours(self.room))
+        self.assertGreater(hours[2], hours[0] * 1.3)
+        # Two small loads are as much laundry as a medium one
+        small = physics.Load(size=0.5)
+        self.assertAlmostEqual(self._hours(self.room, small, small), hours[1])
 
     def test_length_of_the_slots_does_not_matter(self) -> None:
         """Not even in a tiny room, whose humidity changes quickly."""
@@ -167,7 +179,7 @@ class TestRoomHumidity(unittest.TestCase):
                 for start in range(0, 72 * 60, minutes)
             ]
 
-        loads = [(0.0, const.LOAD_NORMAL)] * 2
+        loads = [physics.Load()] * 2
         for change in ({}, {"window_open": True}, {"dehumidifier_active": True, "ac_mode": "dry"}):
             with self.subTest(change):
                 room = replace(self.room, room_size_m2=4.0, **change)
@@ -282,13 +294,13 @@ class TestOutdoorSimulation(unittest.TestCase):
         self.assertLess(sim.hours, 12.0)
 
     def test_advance_progress_heavy_and_rewet(self) -> None:
-        p1 = physics.advance_progress(0.0, 20.0, const.LOAD_NORMAL, 30.0)
+        p1 = physics.advance_progress(0.0, 20.0, const.LOAD_FACTORS[const.LOAD_NORMAL], 30.0)
         self.assertAlmostEqual(p1, 10.0, places=3)
-        p_heavy = physics.advance_progress(0.0, 20.0, const.LOAD_HEAVY, 30.0)
+        p_heavy = physics.advance_progress(0.0, 20.0, const.LOAD_FACTORS[const.LOAD_HEAVY], 30.0)
         self.assertLess(p_heavy, p1)
-        p_wet = physics.advance_progress(10.0, 0.0, const.LOAD_NORMAL, 30.0, is_getting_wet=True)
+        p_wet = physics.advance_progress(10.0, 0.0, const.LOAD_FACTORS[const.LOAD_NORMAL], 30.0, is_getting_wet=True)
         self.assertAlmostEqual(p_wet, 4.0, places=3)
-        p_cap = physics.advance_progress(99.0, 20.0, const.LOAD_LIGHT, 240.0)
+        p_cap = physics.advance_progress(99.0, 20.0, const.LOAD_FACTORS[const.LOAD_LIGHT], 240.0)
         self.assertEqual(p_cap, 100.0)
 
     def test_cold_outdoor_light_breeze_slower_than_warm_indoor(self) -> None:
@@ -468,7 +480,7 @@ class TestOutdoorSimulation(unittest.TestCase):
                         )
                         wet = rain and zone_type == const.ZONE_TYPE_OUTDOOR
                         progress = physics.advance_progress(
-                            progress, rate, load_type, 1.0, is_getting_wet=wet
+                            progress, rate, factor, 1.0, is_getting_wet=wet
                         )
                         minutes += 1
                     self.assertAlmostEqual(sim.hours, minutes / 60.0, delta=0.1)
@@ -498,7 +510,7 @@ class TestOutdoorSimulation(unittest.TestCase):
             dst_spec=indoor_spec,
             dst_rate_pct_h=indoor_rate,
             progress_pct=20.0,
-            load_type=const.LOAD_HEAVY,
+            load_factor=const.LOAD_FACTORS[const.LOAD_HEAVY],
             current_remaining_hours=15.0,
             now_dt=now,
         )
@@ -547,7 +559,7 @@ class TestOutdoorSimulation(unittest.TestCase):
             dst_current=rainy_current,
             forecast=rainy_forecast,
             progress_pct=20.0,
-            load_type=const.LOAD_NORMAL,
+            load_factor=const.LOAD_FACTORS[const.LOAD_NORMAL],
             current_remaining_hours=6.0,
             rain_prob_threshold=40.0,
             now_dt=now,
@@ -655,7 +667,7 @@ class TestOutdoorSimulation(unittest.TestCase):
             dst_spec=in_spec,
             dst_rate_pct_h=in_rate,
             progress_pct=10.0,
-            load_type=const.LOAD_HEAVY,
+            load_factor=const.LOAD_FACTORS[const.LOAD_HEAVY],
             current_remaining_hours=stay_hours,
             now_dt=now,
             src_schedule=src_sched,
@@ -703,7 +715,7 @@ class TestOutdoorSimulation(unittest.TestCase):
             dst_current=cur_out,
             forecast=dry_fc,
             progress_pct=0.0,
-            load_type=const.LOAD_NORMAL,
+            load_factor=const.LOAD_FACTORS[const.LOAD_NORMAL],
             current_remaining_hours=stay_hours,
             rain_prob_threshold=60.0,
             now_dt=now,
@@ -731,7 +743,7 @@ class TestOutdoorSimulation(unittest.TestCase):
             dst_current=cur_out,
             forecast=rain_fc,
             progress_pct=0.0,
-            load_type=const.LOAD_NORMAL,
+            load_factor=const.LOAD_FACTORS[const.LOAD_NORMAL],
             current_remaining_hours=stay_hours,
             rain_prob_threshold=60.0,
             now_dt=now,
@@ -841,7 +853,7 @@ class TestOutdoorSimulation(unittest.TestCase):
             dst_spec=in_spec,
             dst_rate_pct_h=physics.compute_indoor_rate(base_cond, 1.0),
             progress_pct=15.0,
-            load_type=const.LOAD_HEAVY,
+            load_factor=const.LOAD_FACTORS[const.LOAD_HEAVY],
             current_remaining_hours=24.0,
             now_dt=now,
             dst_schedule=dst_sched,
@@ -949,6 +961,141 @@ class TestHourlyForecast(unittest.TestCase):
     def test_old_forecast(self) -> None:
         self.assertEqual(physics.hourly_forecast([self._point(8)], self.now), [])
         self.assertEqual(physics.hourly_forecast([], self.now, self._point(10)), [])
+
+
+class TestSpinSpeed(unittest.TestCase):
+    """The slower the washing machine spins, the more water has to dry."""
+
+    def test_drying_time_follows_the_water_left(self) -> None:
+        factors = [
+            physics.load_factor_for(const.LOAD_NORMAL, speed) for speed in range(300, 1900, 100)
+        ]
+        self.assertEqual(factors, sorted(factors, reverse=True))
+        self.assertEqual(physics.load_factor_for(const.LOAD_NORMAL, 1200), 1.0)
+        self.assertAlmostEqual(physics.load_factor_for(const.LOAD_NORMAL, 800), 70 / 52)
+        self.assertAlmostEqual(physics.load_factor_for(const.LOAD_NORMAL, 1000), 61 / 52)
+        self.assertAlmostEqual(physics.load_factor_for(const.LOAD_HEAVY, 1600), 1.55 * 44 / 52)
+        # Speeds beyond the known ones
+        self.assertEqual(factors[0], factors[1])
+        self.assertEqual(factors[-1], factors[-3])
+
+    def test_correcting_the_spin_speed(self) -> None:
+        """A corrected load is as far as one that had the right speed from the start."""
+        start = datetime(2026, 6, 1, 10, tzinfo=UTC)
+        right = physics.SessionState(started_at=start, spin_speed=800)
+        corrected = physics.SessionState(started_at=start)
+        for load in (right, corrected):
+            physics.advance_session(load, 15.0, 240.0)
+        self.assertGreater(corrected.progress_pct, right.progress_pct)
+
+        physics.correct_load(corrected, spin_speed=800, load_size=const.LOAD_SIZE_LARGE)
+
+        self.assertAlmostEqual(corrected.progress_pct, right.progress_pct)
+        self.assertAlmostEqual(corrected.delivered_units, right.delivered_units)
+        self.assertEqual(corrected.load_type, const.LOAD_NORMAL)
+        self.assertEqual(corrected.load.size, 1.5)
+
+
+class TestStartOptions(unittest.TestCase):
+    """When to hang a load."""
+
+    madrid = ZoneInfo("Europe/Madrid")
+    now = datetime(2026, 7, 1, 20, 20, tzinfo=madrid)
+
+    def _options(
+        self,
+        rates: dict[int, float],
+        rain: tuple[int, ...] = (),
+        known_hours: int = 48,
+        hours_now: float = 12.0,
+        zone_type: str = const.ZONE_TYPE_OUTDOOR,
+        slowdown: tuple[float, ...] = (),
+    ) -> list[object]:
+        """Return the options with a drying rate from each hour on, counted from now."""
+        slots = physics.hourly_slots(self.now, self.madrid)
+        schedule = [
+            (start, hours, rates[max(hour for hour in rates if hour <= i)], i in rain)
+            for i, (start, hours, _, _) in enumerate(slots)
+        ]
+        return physics.find_start_options(
+            physics.ZoneSpec(zone_id="z", name="Terrace", zone_type=zone_type),
+            schedule,
+            physics.Load(),
+            hours_now=hours_now,
+            known_until=self.now + timedelta(hours=known_hours),
+            local_tz=self.madrid,
+            slowdown=slowdown,
+        )
+
+    def test_slots_start_on_the_hour(self) -> None:
+        slots = physics.hourly_slots(self.now, self.madrid)
+        self.assertEqual(len(slots), 48)
+        self.assertEqual(slots[0][0], self.now)
+        self.assertAlmostEqual(slots[0][1], 2 / 3)
+        self.assertEqual({start.minute for start, *_ in slots[1:]}, {0})
+        self.assertEqual(slots[1][0], self.now.replace(hour=21, minute=0))
+        # Also where the time zone is half an hour off
+        slots = physics.hourly_slots(self.now, ZoneInfo("Asia/Kolkata"))
+        self.assertEqual(slots[1][0].astimezone(ZoneInfo("Asia/Kolkata")).minute, 0)
+        self.assertAlmostEqual(slots[0][1], 1 / 6)
+
+    def test_waits_for_the_sun(self) -> None:
+        # Fast from 9:00 to 19:00, which is 13 hours after now
+        now, later = options = self._options({0: 5.0, 13: 30.0, 23: 5.0})
+        self.assertEqual((now.wait_hours, now.drying_hours), (0.0, 12.0))
+        self.assertEqual(later.start, datetime(2026, 7, 2, 9, 0, tzinfo=self.madrid))
+        self.assertAlmostEqual(later.drying_hours, physics.TOTAL_EFFECTIVE_UNITS / 30)
+        self.assertAlmostEqual(later.wait_hours, 12 + 2 / 3)
+        self.assertEqual(
+            later.estimated_ready, later.start + timedelta(hours=later.drying_hours)
+        )
+        self.assertIs(physics.choose_start(options), later)
+
+    def test_does_not_wait_for_little(self) -> None:
+        # Waiting saves hours of drying, but takes too long for that
+        options = self._options({0: 10.0, 13: 13.5})
+        self.assertLess(options[1].drying_hours, options[0].drying_hours - 3.0)
+        self.assertIs(physics.choose_start(options), options[0])
+
+    def test_never_suggests_the_night(self) -> None:
+        # Fastest from 3:00 to 8:00, but nobody gets up for that
+        options = self._options({0: 5.0, 7: 40.0, 12: 5.0})
+        self.assertEqual(options[1].start.hour, 21)
+
+    def test_avoids_rain(self) -> None:
+        rates = {0: 5.0, 13: 30.0}
+        dry_day = self._options(rates)[1].start
+        # Showers now and at noon
+        (after_rain,) = self._options(rates, rain=(0, 16))
+        self.assertEqual(after_rain.start, dry_day + timedelta(hours=4))
+        # A roof keeps them off
+        covered = self._options(
+            rates, rain=(0, 16), zone_type=const.ZONE_TYPE_OUTDOOR_COVERED
+        )
+        self.assertEqual([option.wait_hours > 0 for option in covered], [False, True])
+        self.assertEqual(covered[1].start, dry_day)
+        self.assertEqual(self._options(rates, rain=tuple(range(48))), [])
+        self.assertIsNone(physics.choose_start([]))
+
+    def test_has_to_be_dry_before_the_forecast_ends(self) -> None:
+        rates = {0: 5.0, 13: 30.0}
+        self.assertEqual(self._options(rates, known_hours=17)[1].start.hour, 9)
+        self.assertEqual(self._options(rates, known_hours=15)[1].start.hour, 21)
+        self.assertEqual(len(self._options(rates, known_hours=14)), 1)
+        # Without a forecast only now is known
+        (now,) = self._options(rates, known_hours=0)
+        self.assertEqual(now.wait_hours, 0.0)
+        # In a zone where nothing dries, not even that
+        self.assertEqual(
+            self._options(rates, known_hours=0, hours_now=const.MAX_ESTIMATE_HOURS), []
+        )
+
+    def test_counts_what_the_load_adds_to_the_room(self) -> None:
+        plain = self._options({0: 5.0, 13: 10.0}, zone_type=const.ZONE_TYPE_INDOOR)[1]
+        slower = self._options(
+            {0: 5.0, 13: 10.0}, zone_type=const.ZONE_TYPE_INDOOR, slowdown=(0.5,) * 48
+        )[1]
+        self.assertAlmostEqual(slower.drying_hours, plain.drying_hours * 2)
 
 
 if __name__ == "__main__":

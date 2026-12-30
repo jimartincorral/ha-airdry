@@ -18,18 +18,24 @@ from .const import (
     ATTR_FROM_ZONE,
     ATTR_INITIAL_PROGRESS,
     ATTR_LABEL,
+    ATTR_LOAD_SIZE,
     ATTR_LOAD_TYPE,
     ATTR_REPLACE_EXISTING,
     ATTR_SESSION_ID,
+    ATTR_SPIN_SPEED,
     ATTR_TO_ZONE,
     ATTR_ZONE,
     DOMAIN,
     FEEDBACK_NONE,
     FEEDBACK_OPTIONS,
+    LOAD_SIZES,
     LOAD_TYPES,
+    MAX_SPIN_SPEED,
+    MIN_SPIN_SPEED,
     SERVICE_APPLY_RECOMMENDED_ACTION,
     SERVICE_EVALUATE,
     SERVICE_FINISH_DRYING,
+    SERVICE_GET_HISTORY,
     SERVICE_KEEP_DRYING,
     SERVICE_MOVE_DRYING,
     SERVICE_RESET_CALIBRATION,
@@ -39,7 +45,8 @@ from .const import (
 from .coordinator import AirDryCoordinator, select_best_zone, unknown_zone_error
 from .errors import action_error, input_error
 from .issues import async_clear_issues
-from .storage import AirDryStore
+from .physics import choose_start
+from .storage import AirDryHistory, AirDryStore
 
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
@@ -53,10 +60,14 @@ type AirDryConfigEntry = ConfigEntry[AirDryCoordinator]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
+_SPIN_SPEED = vol.All(vol.Coerce(int), vol.Range(min=MIN_SPIN_SPEED, max=MAX_SPIN_SPEED))
+
 _SERVICE_START_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_ZONE): cv.string,
         vol.Optional(ATTR_LOAD_TYPE): vol.In(LOAD_TYPES),
+        vol.Optional(ATTR_LOAD_SIZE): vol.In(LOAD_SIZES),
+        vol.Optional(ATTR_SPIN_SPEED): _SPIN_SPEED,
         vol.Optional(ATTR_INITIAL_PROGRESS, default=0.0): vol.All(
             vol.Coerce(float), vol.Range(min=0.0, max=100.0)
         ),
@@ -94,11 +105,19 @@ _SERVICE_UPDATE_LOAD_SCHEMA = vol.All(
             vol.Optional(ATTR_ZONE): cv.string,
             vol.Optional(ATTR_SESSION_ID): cv.string,
             vol.Optional(ATTR_LOAD_TYPE): vol.In(LOAD_TYPES),
+            vol.Optional(ATTR_LOAD_SIZE): vol.In(LOAD_SIZES),
+            vol.Optional(ATTR_SPIN_SPEED): _SPIN_SPEED,
             vol.Optional(ATTR_LABEL): cv.string,
             vol.Optional(ATTR_ENTRY_ID): cv.string,
         }
     ),
-    cv.has_at_least_one_key(ATTR_LOAD_TYPE, ATTR_LABEL),
+    cv.has_at_least_one_key(ATTR_LOAD_TYPE, ATTR_LOAD_SIZE, ATTR_SPIN_SPEED, ATTR_LABEL),
+)
+_SERVICE_HISTORY_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ZONE): cv.string,
+        vol.Optional(ATTR_ENTRY_ID): cv.string,
+    }
 )
 _SERVICE_EVALUATE_SCHEMA = vol.Schema(
     {
@@ -172,10 +191,14 @@ def _merge_evaluations(coordinators: list[AirDryCoordinator]) -> dict[str, Any]:
     best = select_best_zone(
         zone for coord in coordinators for zone in coord.data.zones.values()
     )
+    best_start = choose_start(
+        coord.data.best_start for coord in coordinators if coord.data.best_start
+    )
     return {
         "entry_id": None,
         "best_zone_id": best.spec.zone_id if best else None,
         "best_zone_name": best.spec.name if best else None,
+        "best_start": best_start.as_dict() if best_start else None,
         "active_sessions_count": sum(p["active_sessions_count"] for p in payloads),
         "sessions": [session for p in payloads for session in p["sessions"]],
         "zones": [zone for p in payloads for zone in p["zones"]],
@@ -194,6 +217,8 @@ async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
             initial_progress=call.data.get(ATTR_INITIAL_PROGRESS, 0.0),
             label=call.data.get(ATTR_LABEL),
             replace_existing=call.data.get(ATTR_REPLACE_EXISTING, False),
+            load_size=call.data.get(ATTR_LOAD_SIZE),
+            spin_speed=call.data.get(ATTR_SPIN_SPEED),
         )
 
     async def _handle_move(call: ServiceCall) -> ServiceResponse:
@@ -252,7 +277,22 @@ async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
             session_id=session_id,
             load_type=call.data.get(ATTR_LOAD_TYPE),
             label=call.data.get(ATTR_LABEL),
+            load_size=call.data.get(ATTR_LOAD_SIZE),
+            spin_speed=call.data.get(ATTR_SPIN_SPEED),
         )
+
+    async def _handle_get_history(call: ServiceCall) -> ServiceResponse:
+        zone_ref = call.data.get(ATTR_ZONE)
+        entry_id = call.data.get(ATTR_ENTRY_ID)
+        coord = _resolve_coordinator(hass, entry_id, zone_ref=zone_ref)
+        if zone_ref or entry_id:
+            return coord.build_history_payload(zone_ref)
+        payloads = [coord.build_history_payload() for coord in _get_coordinators(hass)]
+        loads = [load for payload in payloads for load in payload["loads"]]
+        return {
+            "loads": sorted(loads, key=lambda load: load["finished_at"], reverse=True),
+            "zones": [zone for payload in payloads for zone in payload["zones"]],
+        }
 
     async def _handle_evaluate(call: ServiceCall) -> ServiceResponse:
         zone_ref = call.data.get(ATTR_ZONE)
@@ -319,6 +359,14 @@ async def async_setup(hass: HomeAssistant, _config: dict) -> bool:
             schema=_SERVICE_UPDATE_LOAD_SCHEMA,
             supports_response=SupportsResponse.OPTIONAL,
         )
+    if not hass.services.has_service(DOMAIN, SERVICE_GET_HISTORY):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_GET_HISTORY,
+            _handle_get_history,
+            schema=_SERVICE_HISTORY_SCHEMA,
+            supports_response=SupportsResponse.ONLY,
+        )
     if not hass.services.has_service(DOMAIN, SERVICE_EVALUATE):
         hass.services.async_register(
             DOMAIN,
@@ -374,6 +422,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: AirDryConfigEntry) -> b
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: AirDryConfigEntry) -> None:
-    """Delete the loads, calibration, and notices of a deleted hub."""
+    """Delete the loads, history, calibration, and notices of a deleted hub."""
     async_clear_issues(hass, entry)
     await AirDryStore(hass, entry.entry_id).async_remove()
+    await AirDryHistory(hass, entry.entry_id).async_remove()

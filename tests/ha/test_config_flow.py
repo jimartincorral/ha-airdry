@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 from homeassistant.config_entries import SOURCE_RECONFIGURE, SOURCE_USER, ConfigEntryState
@@ -15,6 +17,8 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.airdry.const import DOMAIN
 
 from .common import WEATHER, FakeWeather, set_room, setup_hub, zone, zone_data, zone_id
+
+STRINGS = Path(__file__).parents[2] / "custom_components" / DOMAIN / "strings.json"
 
 
 async def test_create_hub(hass: HomeAssistant, weather: FakeWeather) -> None:
@@ -174,3 +178,28 @@ async def test_disabling_manual_boost_removes_the_switch(
     # Turning the option on again starts with the boost off
     await _reconfigure_zone(hass, entry, "Laundry", has_manual_boost=True)
     assert hass.states.get(switch).state == "off"
+
+
+async def test_options(hass: HomeAssistant, weather: FakeWeather) -> None:
+    entry = await setup_hub(hass, zone("Terrace", "outdoor"))
+    before = zone_data(entry, "Terrace").estimate_normal_hours
+
+    form = await hass.config_entries.options.async_init(entry.entry_id)
+    texts = json.loads(STRINGS.read_text(encoding="utf-8"))["options"]["step"]["init"]
+    assert {str(field) for field in form["data_schema"].schema} == set(texts["data"])
+    values = {
+        str(field): field.description["suggested_value"] for field in form["data_schema"].schema
+    }
+    assert values["default_spin_speed"] == 1200
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"], {**values, "default_spin_speed": 800}
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    # Estimates are about a new load, and that is spun slower now
+    assert zone_data(entry, "Terrace").estimate_normal_hours > before * 1.2
+    await entry.runtime_data.async_start_drying("Terrace")
+    (load,) = zone_data(entry, "Terrace").sessions
+    assert load.spin_speed == 800
+    assert load.time_remaining_hours == zone_data(entry, "Terrace").estimate_normal_hours

@@ -1,7 +1,8 @@
-"""Persistent storage for active AirDry drying sessions, preferences, and calibration."""
+"""Persistent storage for active and finished AirDry loads, preferences, and calibration."""
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -10,22 +11,28 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    DEFAULT_SPIN_SPEED,
     DOMAIN,
     LOAD_NORMAL,
+    LOAD_SIZE_MEDIUM,
     MAX_AUTO_CALIBRATION_FACTOR,
+    MAX_HISTORY_LOADS,
     MIN_AUTO_CALIBRATION_FACTOR,
     STORAGE_VERSION,
 )
 from .physics import TOTAL_EFFECTIVE_UNITS, SessionState, clamp, remaining_effective_units
 
 
+def _parse_time(value: Any) -> datetime | None:
+    parsed = dt_util.parse_datetime(str(value)) if value else None
+    return dt_util.as_utc(parsed) if parsed else None
+
+
 def _parse_session(payload: dict[str, Any]) -> SessionState | None:
     """Deserialize a single SessionState dict, migrating v1.0 payloads safely."""
-    started_at = dt_util.parse_datetime(str(payload.get("started_at", "")))
+    started_at = _parse_time(payload.get("started_at"))
     if started_at is None:
         return None
-    last_tick_raw = payload.get("last_tick_at")
-    last_tick_at = dt_util.parse_datetime(str(last_tick_raw)) if last_tick_raw else None
     progress_pct = clamp(float(payload.get("progress_pct", 0.0)), 0.0, 100.0)
     raw_delivered = payload.get("delivered_units")
     if raw_delivered is not None:
@@ -40,8 +47,10 @@ def _parse_session(payload: dict[str, Any]) -> SessionState | None:
     return SessionState(
         session_id=session_id,
         label=label,
-        started_at=dt_util.as_utc(started_at),
+        started_at=started_at,
         load_type=str(payload.get("load_type", LOAD_NORMAL)),
+        load_size=str(payload.get("load_size", LOAD_SIZE_MEDIUM)),
+        spin_speed=int(payload.get("spin_speed", DEFAULT_SPIN_SPEED)),
         progress_pct=progress_pct,
         delivered_units=delivered_units,
         initial_units=max(0.0, float(payload.get("initial_units", 0.0))),
@@ -49,7 +58,12 @@ def _parse_session(payload: dict[str, Any]) -> SessionState | None:
         uncounted_units=max(0.0, float(payload.get("uncounted_units", 0.0))),
         damp_units=max(0.0, float(payload.get("damp_units", 0.0))),
         room_ah_gm3=float(room_ah) if room_ah is not None else None,
-        last_tick_at=dt_util.as_utc(last_tick_at) if last_tick_at else None,
+        # It's too late for the first estimate of a load from an older version
+        first_estimate=payload.get("first_estimate", {}),
+        dry_at=_parse_time(payload.get("dry_at")),
+        damp_at=_parse_time(payload.get("damp_at")),
+        moved=bool(payload.get("moved", False)),
+        last_tick_at=_parse_time(payload.get("last_tick_at")),
         dry_event_sent=bool(payload.get("dry_event_sent", False)),
         rain_alert_sent=bool(payload.get("rain_alert_sent", False)),
         last_primary_advice=payload.get("last_primary_advice"),
@@ -57,7 +71,7 @@ def _parse_session(payload: dict[str, Any]) -> SessionState | None:
 
 
 class AirDryStore:
-    """Persist multi-load drying sessions, selected load types, boosts, and calibration."""
+    """Persist active loads, what is selected for the next ones, boosts, and calibration."""
 
     def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
         self._store: Store[dict[str, Any]] = Store(
@@ -67,6 +81,7 @@ class AirDryStore:
         )
         self.sessions: dict[str, list[SessionState]] = {}
         self.load_types: dict[str, str] = {}
+        self.load_sizes: dict[str, str] = {}
         self.manual_boosts: dict[str, bool] = {}
         self.auto_calibration: dict[str, dict[str, Any]] = {}
 
@@ -96,6 +111,9 @@ class AirDryStore:
         self.sessions = sessions
         self.load_types = {
             str(k): str(v) for k, v in raw.get("load_types", {}).items()
+        }
+        self.load_sizes = {
+            str(k): str(v) for k, v in raw.get("load_sizes", {}).items()
         }
         self.manual_boosts = {
             str(k): bool(v) for k, v in raw.get("manual_boosts", {}).items()
@@ -132,6 +150,8 @@ class AirDryStore:
                         "label": session.label,
                         "started_at": session.started_at.isoformat(),
                         "load_type": session.load_type,
+                        "load_size": session.load_size,
+                        "spin_speed": session.spin_speed,
                         "progress_pct": round(session.progress_pct, 2),
                         "delivered_units": round(session.delivered_units, 3),
                         "initial_units": round(session.initial_units, 3),
@@ -143,6 +163,10 @@ class AirDryStore:
                             if session.room_ah_gm3 is not None
                             else None
                         ),
+                        "first_estimate": session.first_estimate,
+                        "dry_at": session.dry_at.isoformat() if session.dry_at else None,
+                        "damp_at": session.damp_at.isoformat() if session.damp_at else None,
+                        "moved": session.moved,
                         "last_tick_at": (
                             session.last_tick_at.isoformat() if session.last_tick_at else None
                         ),
@@ -156,6 +180,7 @@ class AirDryStore:
                 if zone_sessions
             },
             "load_types": self.load_types,
+            "load_sizes": self.load_sizes,
             "manual_boosts": self.manual_boosts,
             "auto_calibration": self.auto_calibration,
         }
@@ -171,6 +196,7 @@ class AirDryStore:
         for store_dict, valid_ids in (
             (self.sessions, valid_zone_ids),
             (self.load_types, valid_zone_ids),
+            (self.load_sizes, valid_zone_ids),
             (self.manual_boosts, valid_zone_ids & boost_zone_ids),
             (self.auto_calibration, valid_zone_ids),
         ):
@@ -179,3 +205,27 @@ class AirDryStore:
                 store_dict.pop(zid, None)
                 changed = True
         return changed
+
+
+class AirDryHistory:
+    """Persist finished loads. They are in a file of their own, which rarely changes."""
+
+    def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}.history"
+        )
+        self.loads: list[dict[str, Any]] = []  # Newest first
+
+    async def async_load(self) -> None:
+        """Load finished loads from disk."""
+        if raw := await self._store.async_load():
+            self.loads = raw["loads"]
+
+    async def async_add(self, loads: list[dict[str, Any]]) -> None:
+        """Remember loads that were just finished, and forget the oldest ones."""
+        self.loads = [*loads, *self.loads][:MAX_HISTORY_LOADS]
+        await self._store.async_save({"loads": self.loads})
+
+    async def async_remove(self) -> None:
+        """Delete the file from disk."""
+        await self._store.async_remove()
