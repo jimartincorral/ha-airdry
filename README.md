@@ -14,10 +14,11 @@ Zero external Python dependencies. Configured entirely from the Home Assistant U
 
 - **Multi-load tracking:** start one or multiple independent loads (even inside the **same** zone, e.g., two racks on a terrace), move any load between zones while keeping accumulated progress and delivered effort, and close loads individually.
 - **Physics-based estimates:** Magnus-Tetens saturation vapor pressure, **Stull (2011) wet-bulb depression**, temperature-diffusivity adjustment, **vapor pressure deficit (VPD)**, **absolute humidity (g/m³)**, dew point, and a **two-phase drying curve** (constant-rate `0–70%` plus falling-rate `70–100%`).
-- **48-hour outdoor simulation:** combines your local outdoor sensors (exponential bias correction with a persistent microclimate floor) with cached hourly `weather.get_forecasts`, tuned wind scaling (`v^0.75`), sun strength by its height and the clouds, sun exposure, rain gate, wind gust warnings, and sunset checks. Loads that need longer continue at the average rate of those 48 hours.
+- **Room humidity:** laundry makes its room more humid, which slows it down. Indoor estimates count this for all loads in the room, based on its size, open windows, and devices that remove water.
+- **48-hour outdoor simulation:** combines your local outdoor sensors (exponential bias correction with a persistent microclimate floor) with cached hourly `weather.get_forecasts`, tuned wind scaling (`v^0.75`), the sun's heat by its height and the clouds, sun exposure, rain that makes loads wetter, wind gust warnings, and sunset checks. Loads that need longer continue at the average rate of those 48 hours.
 - **Smart indoor advice:** compares **indoor vs. outdoor absolute humidity** (not misleading relative humidity) before advising whether to open or close windows, detects window + radiator waste, warns when heating needs ventilation, flags mold risk, and prioritizes equipment by efficiency (dehumidifier, circulation fan, AC `dry` only when `T >= 21 °C` and `RH >= 60%`, or AC `heat` / heating adjustments).
 - **Device-linked actions:** one-tap `airdry.apply_recommended_action` triggers your linked AC, radiator, fan, dehumidifier, or manual boost switch.
-- **Censoring-safe auto-calibration:** per-zone manual speed factor (`0.5–2.0`, default `1.0`) combined with optional finish-time feedback (`just_right`, `already_dry`, `still_damp`). Checking late (`already_dry`) **never** slows the model down. Loads that did more than 20% of their drying in another zone do not change the factor.
+- **Censoring-safe auto-calibration:** per-zone manual speed factor (`0.5–2.0`, default `1.0`) combined with optional finish-time feedback (`just_right`, `already_dry`, `still_damp`). Checking late **never** slows the model down: only loads that were `still_damp` when they should have been dry do, by how much longer they took. Loads that did more than 20% of their drying in another zone do not change the factor.
 - **Decoupled channels:** ships with optional **Mobile App** and **Telegram** automation blueprints.
 - **When to move a load:** estimates how long each load would take in every other zone, and the best time to move it.
 - **Repair notices:** tells you when an entity it uses is missing, or when your weather provider has no hourly forecast.
@@ -62,7 +63,7 @@ If a zone has no temperature or humidity from any source, its estimates and advi
 
 After creating the hub, click **Add drying zone** to add any number of zones:
 
-- **Indoor room:** requires temperature & humidity sensors; optionally links window/door sensors, AC (`climate`), radiators (`climate`), fans (`fan`), dehumidifier (`humidifier`), or a manual boost switch (if you have a non-integrated AC/fan).
+- **Indoor room:** requires temperature & humidity sensors; set the room's size (12 m² by default), because laundry dries slower in a small room; optionally links window/door sensors, AC (`climate`), radiators (`climate`), fans (`fan`), dehumidifier (`humidifier`), or a manual boost switch (if you have a non-integrated AC/fan).
 - **Outdoor (open air) / Outdoor (covered):** optional local T/RH sensors, wind exposure (`exposed`, `partial`, `sheltered`), and sun exposure (`full_sun`, `partial_sun`, `shade`).
 
 ### 3. Options
@@ -100,7 +101,7 @@ If a zone has several loads, these entities show the slowest one, and their attr
 | Entity | Description |
 |---|---|
 | **Status** (sensor) | `idle`, `drying`, `dry`, or `rain_alert` (also for dry loads still outside with rain within 6 hours). |
-| **Drying time estimate** (sensor) | Hours a new normal load would take, always up to date (`168` at most). |
+| **Drying time estimate** (sensor) | Hours a new normal load would take next to the loads that hang there already, always up to date (`168` at most). |
 | **Time remaining** (sensor) | Hours left for the active load. Unavailable without one. |
 | **Estimated ready** (sensor) | When the active load should be dry. Unavailable if that would take more than a week. |
 | **Drying progress** (sensor) | Progress of the active load, `0–100%`. |
@@ -223,7 +224,7 @@ To get blueprint changes, update AirDry first, because new blueprints can need n
 - **An outdoor zone is unavailable:** neither your weather provider nor a sensor reports the temperature or humidity. Reconfigure the hub and add outdoor sensors.
 - **AirDry never warns about rain:** check **Settings > Repairs**. If your weather provider has no hourly forecast, choose another one or add a fallback.
 - **An entity is missing:** a sensor or device that AirDry uses was deleted, renamed, or disabled. Enable it again, or reconfigure the hub or zone that uses it.
-- **Estimates are too long or too short:** say how dry each load was when you check it, with a blueprint or the `feedback` of `airdry.finish_drying`, and use `airdry.keep_drying` if it's still damp. AirDry adapts to each zone. You can also set the zone's speed factor yourself, or start over with `airdry.reset_calibration`.
+- **Estimates are too long or too short:** check the size of indoor rooms in the zone's settings. Then say how dry each load was when you check it, with a blueprint or the `feedback` of `airdry.finish_drying`, and use `airdry.keep_drying` if it's still damp. AirDry adapts to each zone. You can also set the zone's speed factor yourself, or start over with `airdry.reset_calibration`.
 - **The phone doesn't ask where you hung the laundry:** the blueprint's **Finished state** has to match your washer sensor's state exactly. Check it in the state tool. Also check the name of the notify action.
 - **"Still damp" does nothing:** the blueprint is newer than AirDry. Update AirDry to 1.6.0 or later.
 - **The blueprint shows "Unknown device":** the automation still works with the zone's name. Pick the zone from the list to remove the warning.

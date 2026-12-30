@@ -136,10 +136,49 @@ async def test_damp_load_calibrates_once(
     second = await _keep_drying(hass, zone="Terrace")
     assert second["calibration"]["reason"] == "consistent_with_model"
 
-    # Then it's dry when expected, so there is nothing more to learn
+    # It took longer than first expected, so finishing it teaches that too
     await advance_until_dry(hass, freezer, entry, "Terrace")
     result = await entry.runtime_data.async_finish_drying("Terrace", feedback="just_right")
-    assert result["calibration"]["new_factor"] == pytest.approx(slower, abs=0.02)
+    assert slower * 0.95 < result["calibration"]["new_factor"] < slower
+
+
+async def test_zone_that_takes_twice_as_long(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory
+) -> None:
+    """After a few loads that stay damp, the zone's estimate is about right."""
+    entry = await setup_hub(hass, zone("Terrace", "outdoor"))
+    real_hours = 2 * zone_data(entry, "Terrace").estimate_normal_hours
+    presses: list[int] = []
+    for _ in range(4):
+        await entry.runtime_data.async_start_drying("Terrace")
+        hours, pressed = 0.0, 0
+        while hours < real_hours:
+            await advance(hass, freezer, entry, 10)
+            hours += 1 / 6
+            if zone_data(entry, "Terrace").status == "dry" and hours < real_hours:
+                await _keep_drying(hass, zone="Terrace")
+                pressed += 1
+                if pressed == 1:
+                    # What was learned about the load survives a restart
+                    assert await hass.config_entries.async_reload(entry.entry_id)
+                    await hass.async_block_till_done()
+        await entry.runtime_data.async_finish_drying("Terrace", feedback="just_right")
+        presses.append(pressed)
+
+    assert presses[0] > presses[-1]
+    assert presses[-1] <= 1
+    assert zone_data(entry, "Terrace").estimate_normal_hours == pytest.approx(real_hours, rel=0.2)
+
+
+async def test_checking_late_does_not_slow_a_zone_down(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory
+) -> None:
+    entry = await setup_hub(hass, zone("Terrace", "outdoor"))
+    await entry.runtime_data.async_start_drying("Terrace")
+    await advance_until_dry(hass, freezer, entry, "Terrace")
+    await advance(hass, freezer, entry, 8 * 60)
+    result = await entry.runtime_data.async_finish_drying("Terrace", feedback="just_right")
+    assert result["calibration"]["new_factor"] == 1.0
 
 
 async def test_damp_load_that_should_be_damp(

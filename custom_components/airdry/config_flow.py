@@ -36,6 +36,7 @@ from .const import (
     CONF_OUTDOOR_HUMIDITY_SENSOR,
     CONF_OUTDOOR_TEMP_SENSOR,
     CONF_RAIN_PROB_THRESHOLD,
+    CONF_ROOM_SIZE,
     CONF_SUN_EXPOSURE,
     CONF_TEMP_SENSOR,
     CONF_UPDATE_INTERVAL,
@@ -49,6 +50,7 @@ from .const import (
     DEFAULT_HUB_NAME,
     DEFAULT_MOLD_RH_THRESHOLD,
     DEFAULT_RAIN_PROB_THRESHOLD,
+    DEFAULT_ROOM_SIZE_M2,
     DEFAULT_UPDATE_INTERVAL,
     DEFAULT_WIND_GUST_THRESHOLD,
     DOMAIN,
@@ -121,6 +123,15 @@ def _indoor_schema(include_meta: bool = False) -> vol.Schema:
             ),
             vol.Required(CONF_HUMIDITY_SENSOR): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="sensor", device_class="humidity")
+            ),
+            vol.Optional(CONF_ROOM_SIZE, default=DEFAULT_ROOM_SIZE_M2): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=2,
+                    max=200,
+                    step=0.5,
+                    unit_of_measurement="m²",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
             ),
             vol.Optional(CONF_WINDOW_SENSORS): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="binary_sensor", multiple=True)

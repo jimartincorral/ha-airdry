@@ -93,6 +93,7 @@
           "data": {
             "temp_sensor": "Temperature sensor",
             "humidity_sensor": "Humidity sensor",
+            "room_size": "Room size",
             "window_sensors": "Window or door sensors",
             "ac_entity": "Air conditioner / heat pump",
             "heater_entities": "Radiators or heaters",
@@ -104,6 +105,7 @@
           "data_description": {
             "temp_sensor": "In the room where the laundry hangs.",
             "humidity_sensor": "In the room where the laundry hangs.",
+            "room_size": "Laundry makes a small room humid sooner, so it dries slower there. If the door stays open, count the rooms it leads to.",
             "window_sensors": "Lets AirDry tell you when to open or close the window.",
             "ac_entity": "AirDry suggests drying or heating with it when that helps, if it has that mode.",
             "heater_entities": "AirDry suggests raising them when the room is cold, and turning them off when a window is open.",
@@ -137,6 +139,7 @@
             "area_id": "Home Assistant area",
             "temp_sensor": "Temperature sensor",
             "humidity_sensor": "Humidity sensor",
+            "room_size": "Room size",
             "window_sensors": "Window or door sensors",
             "ac_entity": "Air conditioner / heat pump",
             "heater_entities": "Radiators or heaters",
@@ -152,6 +155,7 @@
             "area_id": "The area for the zone's device.",
             "temp_sensor": "Where the laundry hangs. If an outdoor zone has none, AirDry uses the hub's sensor or the weather provider.",
             "humidity_sensor": "Where the laundry hangs. If an outdoor zone has none, AirDry uses the hub's sensor or the weather provider.",
+            "room_size": "Laundry makes a small room humid sooner, so it dries slower there. If the door stays open, count the rooms it leads to.",
             "window_sensors": "Lets AirDry tell you when to open or close the window.",
             "ac_entity": "AirDry suggests drying or heating with it when that helps, if it has that mode.",
             "heater_entities": "AirDry suggests raising them when the room is cold, and turning them off when a window is open.",

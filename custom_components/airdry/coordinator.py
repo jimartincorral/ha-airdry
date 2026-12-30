@@ -49,6 +49,7 @@ from .const import (
     CONF_OUTDOOR_HUMIDITY_SENSOR,
     CONF_OUTDOOR_TEMP_SENSOR,
     CONF_RAIN_PROB_THRESHOLD,
+    CONF_ROOM_SIZE,
     CONF_SUN_EXPOSURE,
     CONF_TEMP_SENSOR,
     CONF_UPDATE_INTERVAL,
@@ -63,6 +64,7 @@ from .const import (
     DEFAULT_CALIBRATION_FACTOR,
     DEFAULT_MOLD_RH_THRESHOLD,
     DEFAULT_RAIN_PROB_THRESHOLD,
+    DEFAULT_ROOM_SIZE_M2,
     DEFAULT_UPDATE_INTERVAL,
     DEFAULT_WIND_GUST_THRESHOLD,
     DOMAIN,
@@ -82,7 +84,7 @@ from .const import (
     MAX_DELTA_MINUTES,
     MAX_SESSIONS_PER_ZONE,
     MIN_AUTO_CALIBRATION_FACTOR,
-    MIN_CALIBRATION_FACTOR,
+    MIN_EFFECTIVE_CALIBRATION_FACTOR,
     OUTDOOR_ZONE_TYPES,
     PASSIVE_SAVE_INTERVAL_MINUTES,
     RAIN_ALERT_REARM_MINUTES,
@@ -137,7 +139,7 @@ from .physics import (
     remaining_effective_units,
     set_back_damp_load,
     simulate_outdoor_drying,
-    sunlight_uv,
+    sun_strength,
     upcoming_forecast,
 )
 from .storage import AirDryStore
@@ -325,7 +327,8 @@ class _IndoorZone:
     conditions: IndoorConditions
     rate_pct_h: float
     schedule: list[ScheduleSlot]
-    boost_schedule: list[ScheduleSlot] | None
+    boosted: IndoorConditions | None
+    loads: list[tuple[float, str]]  # Progress and type
 
 
 def zone_identifier(entry_id: str, zone_id: str) -> tuple[str, str]:
@@ -651,7 +654,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         return [
             replace(
                 point,
-                uv_index=self._sunlight_uv(
+                sun=self._sun_strength(
                     point.dt + timedelta(minutes=30),
                     point.condition,
                     point.cloud_coverage_pct,
@@ -685,7 +688,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             precipitation_probability=value("precipitation_probability") or 0.0,
         )
 
-    def _sunlight_uv(
+    def _sun_strength(
         self,
         when: datetime,
         condition: str,
@@ -693,7 +696,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         reported_uv: float | None,
     ) -> float:
         home = Observer(self.hass.config.latitude, self.hass.config.longitude)
-        return sunlight_uv(elevation(home, when), condition, cloud_coverage_pct, reported_uv)
+        return sun_strength(elevation(home, when), condition, cloud_coverage_pct, reported_uv)
 
     async def _async_fetch_heating_schedule(
         self, schedule_entity: str | None, now: datetime
@@ -836,10 +839,10 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         is_raining = condition in RAIN_CONDITIONS
 
         if forecast and not condition:
-            uv_index = forecast[0].uv_index or 0.0
+            sun = forecast[0].sun
         else:
             weather_used = weather_id if cond_primary else fallback_id
-            uv_index = self._sunlight_uv(
+            sun = self._sun_strength(
                 now,
                 condition,
                 self._read_weather(weather_used, "cloud_coverage"),
@@ -852,7 +855,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 rh_pct=clamp(rh_pct, 1.0, 100.0),
                 wind_kmh=max(0.0, wind_kmh),
                 wind_gust_kmh=max(0.0, wind_gust_kmh),
-                uv_index=uv_index,
+                sun=sun,
                 condition=condition,
                 is_raining=is_raining,
             ),
@@ -1038,7 +1041,11 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         results: list[tuple[OutdoorSimulationResult, AdviceResult]] = []
         for session in self.store.sessions.get(spec.zone_id, []):
             simulation = self._simulate_outdoor(
-                update, spec, conditions, self._advance_load(update, spec, session)
+                update,
+                spec,
+                conditions,
+                self._advance_load(update, spec, session),
+                load_factor_for(session.load_type),
             )
             advice = self._outdoor_advice(update, spec, conditions, psychrometrics, simulation)
             if available:
@@ -1095,23 +1102,39 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         conditions, available = self._build_indoor_conditions(update, sub)
         psychrometrics = compute_psychrometrics(conditions.temp_c, conditions.rh_pct)
         rate = compute_indoor_rate(conditions, spec.calibration_factor)
-        schedule = self._indoor_schedule(update, spec, conditions)
-        normal_hours = estimate_indoor_schedule_hours(TOTAL_EFFECTIVE_UNITS, schedule)
         self._set_zone_rate(spec.zone_id, available, rate, False)
+
+        sessions = self.store.sessions.get(spec.zone_id, [])
+        units_left = [self._advance_load(update, spec, session) for session in sessions]
+        if available:
+            conditions = replace(
+                conditions,
+                background_ah_gm3=self._background_humidity(
+                    update, sessions, psychrometrics.absolute_humidity_gm3
+                ),
+            )
+        hanging = [(session.progress_pct, session.load_type) for session in sessions]
+        with_new_load = [*hanging, (0.0, LOAD_NORMAL)]
+        schedule = self._indoor_schedule(update, spec, conditions, hanging)
+        normal_hours = estimate_indoor_schedule_hours(
+            TOTAL_EFFECTIVE_UNITS, self._indoor_schedule(update, spec, conditions, with_new_load)
+        )
 
         boost_schedule: list[ScheduleSlot] | None = None
         normal_boost_hours: float | None = None
         boosted = self._with_boost(conditions, sub) if available else None
         if boosted is not None:
-            boost_schedule = self._indoor_schedule(update, spec, boosted)
+            boost_schedule = self._indoor_schedule(update, spec, boosted, hanging)
             normal_boost_hours = round(
-                estimate_indoor_schedule_hours(TOTAL_EFFECTIVE_UNITS, boost_schedule), 1
+                estimate_indoor_schedule_hours(
+                    TOTAL_EFFECTIVE_UNITS,
+                    self._indoor_schedule(update, spec, boosted, with_new_load),
+                ),
+                1,
             )
 
-        sessions = self.store.sessions.get(spec.zone_id, [])
         loads: list[SessionRuntimeData] = []
-        for session in sessions:
-            units = self._advance_load(update, spec, session)
+        for session, units in zip(sessions, units_left, strict=True):
             self._announce_dry(update, spec, session)
             boost_hours: float | None = None
             if boost_schedule is not None and session.progress_pct < 100.0:
@@ -1143,7 +1166,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             conditions=conditions,
             rate_pct_h=rate,
             schedule=schedule,
-            boost_schedule=boost_schedule,
+            boosted=boosted,
+            loads=hanging,
             data=ZoneRuntimeData(
                 **self._common_zone_data(sub, spec, loads, available),
                 psychrometrics=psychrometrics,
@@ -1164,6 +1188,29 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             ),
         )
 
+    @staticmethod
+    def _background_humidity(
+        update: _Update, sessions: list[SessionState], current_ah_gm3: float
+    ) -> float:
+        """Return the absolute humidity that a room would have without its loads.
+
+        That is what it had when the first of the damp loads was hung there, or what it has
+        now if that is less.
+        """
+        background = min(
+            (
+                session.room_ah_gm3
+                for session in sessions
+                if session.room_ah_gm3 is not None and session.progress_pct < 100.0
+            ),
+            default=current_ah_gm3,
+        )
+        for session in sessions:
+            if session.room_ah_gm3 is None:
+                session.room_ah_gm3 = background
+                update.sessions_changed = True
+        return min(background, current_ah_gm3)
+
     def _zone_spec(self, sub: ConfigSubentry) -> ZoneSpec:
         """Return the zone's configuration with its manual and learned calibration."""
         manual = _manual_calibration(sub)
@@ -1175,7 +1222,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             wind_exposure=str(sub.data.get(CONF_WIND_EXPOSURE, WIND_EXPOSED)),
             sun_exposure=str(sub.data.get(CONF_SUN_EXPOSURE, SUN_FULL)),
             calibration_factor=clamp(
-                manual * learned, MIN_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR
+                manual * learned, MIN_EFFECTIVE_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR
             ),
         )
 
@@ -1227,7 +1274,12 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         }
 
     def _simulate_outdoor(
-        self, update: _Update, spec: ZoneSpec, conditions: OutdoorConditions, units: float
+        self,
+        update: _Update,
+        spec: ZoneSpec,
+        conditions: OutdoorConditions,
+        units: float,
+        load_factor: float = 1.0,
     ) -> OutdoorSimulationResult:
         return simulate_outdoor_drying(
             remaining_units_normal=units,
@@ -1236,6 +1288,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             zone=spec,
             rain_prob_threshold=update.rain_threshold,
             now_dt=update.now,
+            load_factor=load_factor,
         )
 
     def _outdoor_advice(
@@ -1266,6 +1319,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         update: _Update,
         spec: ZoneSpec,
         conditions: IndoorConditions,
+        loads: list[tuple[float, str]],
         template: list[ScheduleSlot] | None = None,
     ) -> list[ScheduleSlot]:
         return build_indoor_schedule_from_conditions(
@@ -1276,6 +1330,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             local_tz=dt_util.get_default_time_zone(),
             weekly_blocks=update.heating_weekly_blocks,
             next_event=update.heating_next_event,
+            loads=loads,
         )
 
     def _is_on(self, entity_id: str | None) -> bool:
@@ -1313,6 +1368,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             fan_active=any(map(self._is_on, sub.data.get(CONF_FAN_ENTITIES) or [])),
             manual_boost_active=bool(sub.data.get(CONF_HAS_MANUAL_BOOST))
             and self.store.manual_boosts.get(sub.subentry_id, False),
+            room_size_m2=float(sub.data.get(CONF_ROOM_SIZE, DEFAULT_ROOM_SIZE_M2)),
         )
         return conditions, available
 
@@ -1532,6 +1588,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     update,
                     from_indoor.data.spec,
                     from_indoor.conditions,
+                    from_indoor.loads,
                     template=_outdoor_schedule(target),
                 )
             alternatives.append(
@@ -1551,11 +1608,26 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         for zone_id, target in indoor.items():
             if zone_id == load.zone_id or not target.data.available:
                 continue
-            target_schedule = target.schedule
+            # The load would dry together with those that hang there
+            loads = [*target.loads, (load.progress_pct, load.load_type)]
+            target_schedule = self._indoor_schedule(
+                update, target.data.spec, target.conditions, loads, template=outdoor_schedule
+            )
+            schedule_without_load = target.schedule
             if outdoor_schedule is not None:
-                target_schedule = self._indoor_schedule(
-                    update, target.data.spec, target.conditions, template=outdoor_schedule
+                # Both schedules need the same time slots
+                schedule_without_load = self._indoor_schedule(
+                    update,
+                    target.data.spec,
+                    target.conditions,
+                    target.loads,
+                    template=outdoor_schedule,
                 )
+            boost_schedule = (
+                self._indoor_schedule(update, target.data.spec, target.boosted, loads)
+                if target.boosted
+                else None
+            )
             alternatives.append(
                 compute_move_alternative_indoor(
                     dst_spec=target.data.spec,
@@ -1567,7 +1639,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     src_schedule=from_indoor.schedule if from_indoor else outdoor_schedule,
                     src_open_air=open_air,
                     dst_schedule=target_schedule,
-                    dst_boost_schedule=target.boost_schedule,
+                    dst_boost_schedule=boost_schedule,
+                    dst_schedule_without_load=schedule_without_load,
                 )
             )
         alternatives.sort(key=lambda a: (a.rain_risk, a.time_remaining_hours))
@@ -1739,6 +1812,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         session.rain_alert_sent = False
         session.rain_clear_since = None
         session.units_before_move = session.delivered_units
+        # What was learned about the load in the other zone doesn't say much about this one
+        session.uncounted_units = session.damp_units = 0.0
+        session.room_ah_gm3 = None
         session.last_tick_at = now
         dst_list.append(session)
         self.store.sessions[dst_id] = dst_list
@@ -1809,6 +1885,8 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             feedback=feedback,
             elapsed_hours=_elapsed_hours(session, now),
             units_elsewhere=session.units_before_move,
+            uncounted_units=session.uncounted_units,
+            damp_units=session.damp_units,
         )
         if result.applied:
             samples += 1
@@ -1860,8 +1938,10 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         resolved_id, session = self._find_checked_load(zone_id, session_id)
         now = dt_util.utcnow()
         self._credit_drying(session, resolved_id, now)
+        sub = self.entry.subentries[resolved_id]
+        old_factor = self._zone_spec(sub).calibration_factor
         calibration = self._calibrate(resolved_id, session, FEEDBACK_STILL_DAMP, now)
-        set_back_damp_load(session)
+        set_back_damp_load(session, self._zone_spec(sub).calibration_factor / old_factor)
         await self.store.async_save()
         self._save_now_marker()
         await self.async_refresh()

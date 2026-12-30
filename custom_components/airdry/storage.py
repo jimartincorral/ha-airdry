@@ -34,6 +34,7 @@ def _parse_session(payload: dict[str, Any]) -> SessionState | None:
         delivered_units = max(0.0, TOTAL_EFFECTIVE_UNITS - remaining_effective_units(progress_pct))
     raw_sid = str(payload.get("session_id") or "").strip()
     session_id = raw_sid or uuid4().hex[:8]
+    room_ah = payload.get("room_ah_gm3")
     raw_label = payload.get("label")
     label = str(raw_label).strip() if raw_label else None
     return SessionState(
@@ -45,6 +46,9 @@ def _parse_session(payload: dict[str, Any]) -> SessionState | None:
         delivered_units=delivered_units,
         initial_units=max(0.0, float(payload.get("initial_units", 0.0))),
         units_before_move=max(0.0, float(payload.get("units_before_move", 0.0))),
+        uncounted_units=max(0.0, float(payload.get("uncounted_units", 0.0))),
+        damp_units=max(0.0, float(payload.get("damp_units", 0.0))),
+        room_ah_gm3=float(room_ah) if room_ah is not None else None,
         last_tick_at=dt_util.as_utc(last_tick_at) if last_tick_at else None,
         dry_event_sent=bool(payload.get("dry_event_sent", False)),
         rain_alert_sent=bool(payload.get("rain_alert_sent", False)),
@@ -132,6 +136,13 @@ class AirDryStore:
                         "delivered_units": round(session.delivered_units, 3),
                         "initial_units": round(session.initial_units, 3),
                         "units_before_move": round(session.units_before_move, 3),
+                        "uncounted_units": round(session.uncounted_units, 3),
+                        "damp_units": round(session.damp_units, 3),
+                        "room_ah_gm3": (
+                            round(session.room_ah_gm3, 2)
+                            if session.room_ah_gm3 is not None
+                            else None
+                        ),
                         "last_tick_at": (
                             session.last_tick_at.isoformat() if session.last_tick_at else None
                         ),

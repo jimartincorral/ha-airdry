@@ -93,6 +93,7 @@
           "data": {
             "temp_sensor": "Sensor de temperatura",
             "humidity_sensor": "Sensor de humedad",
+            "room_size": "Tamaño de la habitación",
             "window_sensors": "Sensores de ventana o puerta",
             "ac_entity": "Aire acondicionado / bomba de calor",
             "heater_entities": "Radiadores o calefactores",
@@ -104,6 +105,7 @@
           "data_description": {
             "temp_sensor": "En la habitación donde tiendes la ropa.",
             "humidity_sensor": "En la habitación donde tiendes la ropa.",
+            "room_size": "La ropa humedece antes una habitación pequeña, así que allí tarda más en secarse. Si dejas la puerta abierta, cuenta también las habitaciones a las que da.",
             "window_sensors": "Permiten que AirDry te diga cuándo abrir o cerrar la ventana.",
             "ac_entity": "AirDry sugiere deshumidificar o calentar con él cuando ayuda, si tiene ese modo.",
             "heater_entities": "AirDry sugiere subirlos cuando la habitación está fría y apagarlos cuando hay una ventana abierta.",
@@ -137,6 +139,7 @@
             "area_id": "Área de Home Assistant",
             "temp_sensor": "Sensor de temperatura",
             "humidity_sensor": "Sensor de humedad",
+            "room_size": "Tamaño de la habitación",
             "window_sensors": "Sensores de ventana o puerta",
             "ac_entity": "Aire acondicionado / bomba de calor",
             "heater_entities": "Radiadores o calefactores",
@@ -152,6 +155,7 @@
             "area_id": "El área del dispositivo de la zona.",
             "temp_sensor": "Donde tiendes la ropa. Si una zona exterior no tiene, AirDry usa el sensor del hub o el proveedor meteorológico.",
             "humidity_sensor": "Donde tiendes la ropa. Si una zona exterior no tiene, AirDry usa el sensor del hub o el proveedor meteorológico.",
+            "room_size": "La ropa humedece antes una habitación pequeña, así que allí tarda más en secarse. Si dejas la puerta abierta, cuenta también las habitaciones a las que da.",
             "window_sensors": "Permiten que AirDry te diga cuándo abrir o cerrar la ventana.",
             "ac_entity": "AirDry sugiere deshumidificar o calentar con él cuando ayuda, si tiene ese modo.",
             "heater_entities": "AirDry sugiere subirlos cuando la habitación está fría y apagarlos cuando hay una ventana abierta.",
