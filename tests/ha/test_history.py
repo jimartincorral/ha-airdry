@@ -200,11 +200,14 @@ async def test_loads_from_older_versions(
     assert load["estimated_hours"] is load["estimate_error_hours"] is None
 
 
-async def test_history_of_zones_and_hubs(hass: HomeAssistant, weather: FakeWeather) -> None:
+async def test_history_of_zones_and_hubs(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory
+) -> None:
     home = await setup_hub(hass, zone("Terrace", "outdoor"), zone("Balcony", "outdoor"))
     cabin = await setup_hub(hass, zone("Porch", "outdoor_covered"))
 
     async def _dry(entry: MockConfigEntry, name: str, **values: Any) -> None:
+        freezer.tick(timedelta(minutes=1))
         await entry.runtime_data.async_start_drying(name, **values)
 
     await _dry(home, "Terrace", label="first")
