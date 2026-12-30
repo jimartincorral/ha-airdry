@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
@@ -12,7 +14,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import AirDryConfigEntry
 from .const import OUTDOOR_ZONE_TYPES, ZONE_TYPE_INDOOR
 from .coordinator import AirDryCoordinator
-from .entity import AirDryZoneEntity
+from .entity import AirDryHubEntity, AirDryZoneEntity
 
 
 async def async_setup_entry(
@@ -20,8 +22,9 @@ async def async_setup_entry(
     entry: AirDryConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up AirDry binary sensors per zone."""
+    """Set up AirDry hub and zone binary sensors."""
     coordinator = entry.runtime_data
+    async_add_entities([AirDryGoodTimeBinarySensor(coordinator)])
     if not coordinator.data:
         return
 
@@ -32,6 +35,30 @@ async def async_setup_entry(
         if zone.spec.zone_type == ZONE_TYPE_INDOOR:
             entities.append(AirDryMoldRiskBinarySensor(coordinator, zone_id))
         async_add_entities(entities, config_subentry_id=zone_id)
+
+
+class AirDryGoodTimeBinarySensor(AirDryHubEntity, BinarySensorEntity):
+    """On while waiting wouldn't make the next load dry much faster."""
+
+    _attr_translation_key = "good_time_to_hang"
+    _attr_icon = "mdi:hanger"
+
+    def __init__(self, coordinator: AirDryCoordinator) -> None:
+        super().__init__(coordinator, "good_time_to_hang")
+
+    @property
+    def available(self) -> bool:
+        data = self.coordinator.data
+        return super().available and any(zone.available for zone in data.zones.values())
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.data.good_to_hang_since is not None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        best = self.coordinator.data.best_start
+        return {"zone_name": best.zone_name if best else None}
 
 
 class AirDryDryingActiveBinarySensor(AirDryZoneEntity, BinarySensorEntity):

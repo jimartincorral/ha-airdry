@@ -50,6 +50,7 @@
         "title": "AirDry options",
         "data": {
           "default_load_type": "Default load type",
+          "default_spin_speed": "Default spin speed",
           "update_interval": "Update interval",
           "rain_prob_threshold": "Rain probability threshold",
           "wind_gust_threshold": "Strong wind gust alert threshold",
@@ -58,6 +59,7 @@
         },
         "data_description": {
           "default_load_type": "Used in each zone until you choose another type there.",
+          "default_spin_speed": "How fast your washing machine usually spins. The slower it spins, the wetter the laundry and the longer it takes to dry.",
           "update_interval": "AirDry also updates shortly after a sensor changes.",
           "rain_prob_threshold": "AirDry expects rain in hours that reach this probability. Lower it to get more rain warnings.",
           "wind_gust_threshold": "AirDry tells you to secure the laundry from this wind speed.",
@@ -93,6 +95,7 @@
           "data": {
             "temp_sensor": "Temperature sensor",
             "humidity_sensor": "Humidity sensor",
+            "room_size": "Room size",
             "window_sensors": "Window or door sensors",
             "ac_entity": "Air conditioner / heat pump",
             "heater_entities": "Radiators or heaters",
@@ -104,6 +107,7 @@
           "data_description": {
             "temp_sensor": "In the room where the laundry hangs.",
             "humidity_sensor": "In the room where the laundry hangs.",
+            "room_size": "Laundry makes a small room humid sooner, so it dries slower there. If the door stays open, count the rooms it leads to.",
             "window_sensors": "Lets AirDry tell you when to open or close the window.",
             "ac_entity": "AirDry suggests drying or heating with it when that helps, if it has that mode.",
             "heater_entities": "AirDry suggests raising them when the room is cold, and turning them off when a window is open.",
@@ -137,6 +141,7 @@
             "area_id": "Home Assistant area",
             "temp_sensor": "Temperature sensor",
             "humidity_sensor": "Humidity sensor",
+            "room_size": "Room size",
             "window_sensors": "Window or door sensors",
             "ac_entity": "Air conditioner / heat pump",
             "heater_entities": "Radiators or heaters",
@@ -152,6 +157,7 @@
             "area_id": "The area for the zone's device.",
             "temp_sensor": "Where the laundry hangs. If an outdoor zone has none, AirDry uses the hub's sensor or the weather provider.",
             "humidity_sensor": "Where the laundry hangs. If an outdoor zone has none, AirDry uses the hub's sensor or the weather provider.",
+            "room_size": "Laundry makes a small room humid sooner, so it dries slower there. If the door stays open, count the rooms it leads to.",
             "window_sensors": "Lets AirDry tell you when to open or close the window.",
             "ac_entity": "AirDry suggests drying or heating with it when that helps, if it has that mode.",
             "heater_entities": "AirDry suggests raising them when the room is cold, and turning them off when a window is open.",
@@ -186,6 +192,13 @@
         "normal": "Normal",
         "heavy": "Heavy / Towels",
         "delicate": "Delicate"
+      }
+    },
+    "load_size": {
+      "options": {
+        "small": "Small (2 kg)",
+        "medium": "Medium (4 kg)",
+        "large": "Large (6 kg)"
       }
     },
     "wind_exposure": {
@@ -229,6 +242,9 @@
       },
       "active_sessions": {
         "name": "Active sessions"
+      },
+      "best_time_to_hang": {
+        "name": "Best time to hang"
       },
       "status": {
         "name": "Status",
@@ -287,9 +303,15 @@
       },
       "absolute_humidity": {
         "name": "Absolute humidity"
+      },
+      "estimate_accuracy": {
+        "name": "Estimate accuracy"
       }
     },
     "binary_sensor": {
+      "good_time_to_hang": {
+        "name": "Good time to hang"
+      },
       "drying_active": {
         "name": "Drying active"
       },
@@ -308,6 +330,14 @@
           "normal": "Normal",
           "heavy": "Heavy / Towels",
           "delicate": "Delicate"
+        }
+      },
+      "load_size": {
+        "name": "Load size",
+        "state": {
+          "small": "Small (2 kg)",
+          "medium": "Medium (4 kg)",
+          "large": "Large (6 kg)"
         }
       }
     },
@@ -337,6 +367,14 @@
         "load_type": {
           "name": "Load type",
           "description": "Optional load thickness multiplier. Defaults to the zone's current selection."
+        },
+        "load_size": {
+          "name": "Load size",
+          "description": "How much laundry it is, by its dry weight. A big load makes the room more humid, which slows it down indoors. Defaults to the zone's current selection."
+        },
+        "spin_speed": {
+          "name": "Spin speed",
+          "description": "How fast the washing machine spun this load. Defaults to the speed in the hub's options."
         },
         "initial_progress": {
           "name": "Initial progress",
@@ -420,7 +458,7 @@
     },
     "update_load": {
       "name": "Update load",
-      "description": "Correct the type or label of an active drying load. Its progress is recalculated for the new type.",
+      "description": "Correct the type, size, spin speed, or label of an active drying load. Its progress is recalculated.",
       "fields": {
         "zone": {
           "name": "Zone",
@@ -434,6 +472,14 @@
           "name": "Load type",
           "description": "The load's actual type."
         },
+        "load_size": {
+          "name": "Load size",
+          "description": "How much laundry it actually is."
+        },
+        "spin_speed": {
+          "name": "Spin speed",
+          "description": "How fast the washing machine actually spun it."
+        },
         "label": {
           "name": "Load label",
           "description": "New label for the load. Leave the text empty to remove the label."
@@ -441,6 +487,20 @@
         "entry_id": {
           "name": "Hub",
           "description": "The AirDry hub, if you have several. Not needed when you pick a zone or give a session ID."
+        }
+      }
+    },
+    "get_history": {
+      "name": "Get load history",
+      "description": "Return the latest finished loads with their estimated and actual drying times, and how accurate each zone's estimates are.",
+      "fields": {
+        "zone": {
+          "name": "Zone",
+          "description": "Leave empty to get the loads of all zones of all hubs. In YAML you can also write the zone's name."
+        },
+        "entry_id": {
+          "name": "Hub",
+          "description": "The AirDry hub, if you have several and only want one."
         }
       }
     },

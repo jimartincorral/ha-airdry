@@ -128,7 +128,7 @@ async def test_lists_offer_the_zones(hass: HomeAssistant, weather: FakeWeather) 
         for name, field in service["fields"].items()
         if name in ("zone", "from_zone", "to_zone")
     ]
-    assert len(fields) == 9
+    assert len(fields) == 10
     blueprint = (BLUEPRINTS / "mobile_app_drying_flow.yaml").read_text(encoding="utf-8")
     assert blueprint.count(f"model: {MODEL_ZONE}") == 3
     for field in fields:

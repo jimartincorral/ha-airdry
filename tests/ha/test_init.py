@@ -50,13 +50,14 @@ async def test_deleting_the_hub_deletes_its_data(
 ) -> None:
     entry = await setup_hub(hass, zone("Terrace", "outdoor"))
     await entry.runtime_data.async_start_drying("Terrace")
-    key = f"{DOMAIN}.{entry.entry_id}"
-    assert key in hass_storage
+    await entry.runtime_data.async_finish_drying("Terrace")
+    keys = {f"{DOMAIN}.{entry.entry_id}", f"{DOMAIN}.{entry.entry_id}.history"}
+    assert keys <= hass_storage.keys()
 
     await hass.config_entries.async_remove(entry.entry_id)
     await hass.async_block_till_done()
 
-    assert key not in hass_storage
+    assert not keys & hass_storage.keys()
 
 
 async def test_failed_setup_stops_listening(hass: HomeAssistant, weather: FakeWeather) -> None:

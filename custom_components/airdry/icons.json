@@ -15,6 +15,9 @@
     "update_load": {
       "service": "mdi:pencil"
     },
+    "get_history": {
+      "service": "mdi:history"
+    },
     "evaluate": {
       "service": "mdi:refresh"
     },

@@ -41,6 +41,31 @@ LOAD_FACTORS: dict[str, float] = {
     LOAD_DELICATE: 0.80,
 }
 
+# Load sizes, and the water in them relative to a medium load, which is about 4 kg of dry
+# laundry. A bigger load takes as long to dry, if its pieces hang apart, but makes the room
+# more humid.
+LOAD_SIZE_SMALL = "small"
+LOAD_SIZE_MEDIUM = "medium"
+LOAD_SIZE_LARGE = "large"
+LOAD_SIZES: tuple[str, ...] = (LOAD_SIZE_SMALL, LOAD_SIZE_MEDIUM, LOAD_SIZE_LARGE)
+LOAD_SIZE_FACTORS: dict[str, float] = {
+    LOAD_SIZE_SMALL: 0.5,
+    LOAD_SIZE_MEDIUM: 1.0,
+    LOAD_SIZE_LARGE: 1.5,
+}
+
+# Water left in cotton after spinning, in % of its dry weight, by revolutions per minute
+WATER_AFTER_SPIN_PCT: tuple[tuple[int, float], ...] = (
+    (400, 100.0),
+    (800, 70.0),
+    (1200, 52.0),
+    (1400, 50.0),
+    (1600, 44.0),
+)
+MIN_SPIN_SPEED = 400
+MAX_SPIN_SPEED = 1800
+DEFAULT_SPIN_SPEED = 1200  # What the model's drying times are for
+
 # Outdoor exposure factors
 WIND_EXPOSED = "exposed"
 WIND_PARTIAL = "partial"
@@ -201,6 +226,7 @@ SERVICE_FINISH_DRYING = "finish_drying"
 SERVICE_KEEP_DRYING = "keep_drying"
 SERVICE_UPDATE_LOAD = "update_load"
 SERVICE_EVALUATE = "evaluate"
+SERVICE_GET_HISTORY = "get_history"
 SERVICE_APPLY_RECOMMENDED_ACTION = "apply_recommended_action"
 SERVICE_RESET_CALIBRATION = "reset_calibration"
 
@@ -222,6 +248,8 @@ ATTR_ZONE = "zone"
 ATTR_FROM_ZONE = "from_zone"
 ATTR_TO_ZONE = "to_zone"
 ATTR_LOAD_TYPE = "load_type"
+ATTR_LOAD_SIZE = "load_size"
+ATTR_SPIN_SPEED = "spin_speed"
 ATTR_INITIAL_PROGRESS = "initial_progress"
 ATTR_ACTION_TYPE = "action_type"
 ATTR_SESSION_ID = "session_id"
@@ -239,6 +267,7 @@ CONF_HEATING_SCHEDULE_ENTITY = "heating_schedule_entity"
 
 # Hub options keys
 CONF_DEFAULT_LOAD_TYPE = "default_load_type"
+CONF_DEFAULT_SPIN_SPEED = "default_spin_speed"
 CONF_UPDATE_INTERVAL = "update_interval"
 CONF_RAIN_PROB_THRESHOLD = "rain_prob_threshold"
 CONF_WIND_GUST_THRESHOLD = "wind_gust_threshold"
@@ -256,6 +285,7 @@ CONF_HEATER_ENTITIES = "heater_entities"
 CONF_FAN_ENTITIES = "fan_entities"
 CONF_DEHUMIDIFIER_ENTITY = "dehumidifier_entity"
 CONF_HAS_MANUAL_BOOST = "has_manual_boost"
+CONF_ROOM_SIZE = "room_size"
 CONF_WIND_EXPOSURE = "wind_exposure"
 CONF_SUN_EXPOSURE = "sun_exposure"
 CONF_CALIBRATION_FACTOR = "calibration_factor"
@@ -267,12 +297,14 @@ DEFAULT_RAIN_PROB_THRESHOLD = 60  # %
 DEFAULT_WIND_GUST_THRESHOLD = 35.0  # km/h
 DEFAULT_MOLD_RH_THRESHOLD = 70.0  # %
 DEFAULT_CALIBRATION_FACTOR = 1.0
+DEFAULT_ROOM_SIZE_M2 = 12.0
 DEFAULT_AUTO_CALIBRATION = True
 DEFAULT_TARGET_HEATING_TEMP = 23.0  # °C
 DEFAULT_TARGET_AC_HEAT_TEMP = 21.5  # °C
 MIN_CALIBRATION_FACTOR = 0.5
 MAX_CALIBRATION_FACTOR = 2.0
-MIN_AUTO_CALIBRATION_FACTOR = 0.60
+MIN_EFFECTIVE_CALIBRATION_FACTOR = 0.25  # Manual and learned factor together
+MIN_AUTO_CALIBRATION_FACTOR = 0.40
 MAX_AUTO_CALIBRATION_FACTOR = 1.65
 MAX_SESSIONS_PER_ZONE = 10
 FORECAST_CACHE_TTL_MINUTES = 15
@@ -289,3 +321,13 @@ SENSOR_HOLD_MINUTES = 15
 DRY_LOAD_RAIN_LOOKAHEAD_HOURS = 6.0  # Warn about rain for dry loads still outside
 RAIN_ALERT_REARM_MINUTES = 60  # Rain-free time before a load can alert again
 MAX_CALIBRATION_SHARE_ELSEWHERE = 0.2  # Of a load's drying, done in other zones
+STILL_DAMP_NEED = 1.15  # Drying that a still damp load needs, relative to what it got
+MIN_FEEDBACK_HOURS = 0.5  # Feedback on shorter loads says nothing about estimates
+MAX_HISTORY_LOADS = 100  # Finished loads that each hub remembers
+ACCURACY_LOADS = 10  # Latest loads that a zone's accuracy is about
+
+# When to hang the next load
+HANG_FROM_HOUR = 7  # Later starts are only suggested between these hours
+HANG_UNTIL_HOUR = 22
+WAIT_COST = 0.2  # Hours of drying that an hour of waiting has to save
+MIN_WAIT_GAIN_HOURS = 1.0  # What waiting has to save on top of that

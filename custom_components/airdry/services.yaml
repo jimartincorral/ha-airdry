@@ -17,6 +17,24 @@ start_drying:
             - normal
             - heavy
             - delicate
+    load_size:
+      required: false
+      selector:
+        select:
+          translation_key: load_size
+          options:
+            - small
+            - medium
+            - large
+    spin_speed:
+      required: false
+      selector:
+        number:
+          min: 400
+          max: 1800
+          step: 100
+          unit_of_measurement: rpm
+          mode: box
     initial_progress:
       required: false
       default: 0
@@ -139,10 +157,43 @@ update_load:
             - normal
             - heavy
             - delicate
+    load_size:
+      required: false
+      selector:
+        select:
+          translation_key: load_size
+          options:
+            - small
+            - medium
+            - large
+    spin_speed:
+      required: false
+      selector:
+        number:
+          min: 400
+          max: 1800
+          step: 100
+          unit_of_measurement: rpm
+          mode: box
     label:
       required: false
       selector:
         text:
+    entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: airdry
+
+get_history:
+  fields:
+    zone:
+      required: false
+      selector:
+        device:
+          filter:
+            - integration: airdry
+              model: Drying Zone
     entry_id:
       required: false
       selector:

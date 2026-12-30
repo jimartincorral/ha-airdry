@@ -12,15 +12,15 @@ COMPONENT_DIR = ROOT / "custom_components" / "airdry"
 PKG_NAME = "_airdry_test_pkg"
 
 
-def load_airdry_modules() -> tuple[types.ModuleType, types.ModuleType, types.ModuleType]:
-    """Load const, physics, and advisor as submodules of a virtual package."""
+def load_airdry_modules(*names: str) -> tuple[types.ModuleType, ...]:
+    """Load const, physics, and advisor, or others, as submodules of a virtual package."""
     if PKG_NAME not in sys.modules:
         pkg = types.ModuleType(PKG_NAME)
         pkg.__path__ = [str(COMPONENT_DIR)]  # type: ignore[attr-defined]
         sys.modules[PKG_NAME] = pkg
 
     loaded = []
-    for name in ("const", "physics", "advisor"):
+    for name in names or ("const", "physics", "advisor"):
         full_name = f"{PKG_NAME}.{name}"
         if full_name in sys.modules:
             loaded.append(sys.modules[full_name])
@@ -33,4 +33,4 @@ def load_airdry_modules() -> tuple[types.ModuleType, types.ModuleType, types.Mod
         spec.loader.exec_module(module)
         loaded.append(module)
 
-    return loaded[0], loaded[1], loaded[2]
+    return tuple(loaded)

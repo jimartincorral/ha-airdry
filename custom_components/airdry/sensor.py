@@ -32,6 +32,7 @@ async def async_setup_entry(
         [
             AirDryBestZoneSensor(coordinator),
             AirDryActiveSessionsSensor(coordinator),
+            AirDryBestTimeSensor(coordinator),
         ]
     )
 
@@ -49,6 +50,7 @@ async def async_setup_entry(
                 AirDryZonePrimaryAdviceSensor(coordinator, zone_id),
                 AirDryZoneVpdSensor(coordinator, zone_id),
                 AirDryZoneAbsoluteHumiditySensor(coordinator, zone_id),
+                AirDryZoneAccuracySensor(coordinator, zone_id),
             ],
             config_subentry_id=zone_id,
         )
@@ -91,6 +93,41 @@ class AirDryBestZoneSensor(AirDryHubEntity, SensorEntity):
                     "primary_advice": z.advice.primary_code if z.available else None,
                 }
                 for z in self.coordinator.data.zones.values()
+            ],
+        }
+
+
+class AirDryBestTimeSensor(AirDryHubEntity, SensorEntity):
+    """When to hang the next load for it to dry fast. The attributes have the zone."""
+
+    _attr_translation_key = "best_time_to_hang"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:calendar-clock"
+    _unrecorded_attributes = frozenset({"zones"})
+
+    def __init__(self, coordinator: AirDryCoordinator) -> None:
+        super().__init__(coordinator, "best_time_to_hang")
+
+    @property
+    def native_value(self) -> datetime | None:
+        data = self.coordinator.data
+        # While now is best, keep the time since when, instead of changing all the time
+        return data.good_to_hang_since or (data.best_start.start if data.best_start else None)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data
+        best = data.best_start
+        return {
+            "zone_id": best.zone_id if best else None,
+            "zone_name": best.zone_name if best else None,
+            "drying_hours": round(best.drying_hours, 1) if best else None,
+            "drying_hours_now": (
+                round(data.drying_hours_now, 1) if data.drying_hours_now is not None else None
+            ),
+            "estimated_ready": best.estimated_ready.isoformat() if best else None,
+            "zones": [
+                zone.best_start.as_dict() for zone in data.zones.values() if zone.best_start
             ],
         }
 
@@ -384,3 +421,30 @@ class AirDryZoneAbsoluteHumiditySensor(AirDryZoneEntity, SensorEntity):
     def native_value(self) -> float | None:
         zone = self.zone_data
         return round(zone.psychrometrics.absolute_humidity_gm3, 1) if zone else None
+
+
+class AirDryZoneAccuracySensor(AirDryZoneEntity, SensorEntity):
+    """How right the estimates for the latest loads were, from what users said about them."""
+
+    _attr_translation_key = "estimate_accuracy"
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:bullseye-arrow"
+
+    def __init__(self, coordinator: AirDryCoordinator, zone_id: str) -> None:
+        super().__init__(coordinator, zone_id, "estimate_accuracy")
+
+    @property
+    def native_value(self) -> int | None:
+        zone = self.zone_data
+        return zone.accuracy.accuracy_pct if zone and zone.accuracy else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        zone = self.zone_data
+        if not zone or not zone.accuracy:
+            return {}
+        attributes = zone.accuracy.as_dict()
+        del attributes["accuracy_pct"]
+        return attributes

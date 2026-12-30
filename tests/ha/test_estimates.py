@@ -12,8 +12,6 @@ from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.airdry.physics import TOTAL_EFFECTIVE_UNITS
-
 from .common import FakeWeather, advance, set_room, setup_hub, zone, zone_data
 
 # Schedule helpers from YAML keep a timer running
@@ -32,7 +30,7 @@ def damp_weather(weather: FakeWeather) -> FakeWeather:
 
 
 async def _porch_and_garage(hass: HomeAssistant) -> MockConfigEntry:
-    garage = set_room(hass, "garage", temperature=8.0, humidity=84.0)
+    garage = set_room(hass, "garage", temperature=8.0, humidity=75.0)
     return await setup_hub(
         hass,
         zone("Porch", "outdoor_covered", wind_exposure="sheltered", sun_exposure="shade"),
@@ -123,10 +121,14 @@ async def test_heating_until_midnight(
         heating_schedule_entity=schedule,
     )
     laundry = zone_data(entry, "Laundry")
+    assert await hass.config_entries.async_remove(entry.entry_id)
+    without_schedule = await setup_hub(
+        hass, zone("Laundry", "indoor", **_heated_room(hass, "laundry"))
+    )
 
-    # Heating is on all day, so the current rate lasts until the load is dry
+    # Heating is on all day, so it's as if there were no schedule
     assert laundry.estimate_normal_hours == pytest.approx(
-        TOTAL_EFFECTIVE_UNITS / laundry.rate_pct_h, abs=0.1
+        zone_data(without_schedule, "Laundry").estimate_normal_hours, abs=0.1
     )
 
 
@@ -141,7 +143,7 @@ async def test_best_time_to_move_between_rooms(
     entry = await setup_hub(
         hass,
         zone("Hall", "indoor", **set_room(hass, "hall", temperature=20.0, humidity=55.0)),
-        zone("Bath", "indoor", **_heated_room(hass, "bath", temperature=20.0, humidity=62.0)),
+        zone("Bath", "indoor", **_heated_room(hass, "bath", temperature=20.0, humidity=58.0)),
         heating_schedule_entity=schedule,
     )
     await entry.runtime_data.async_start_drying("Hall", load_type="heavy")
@@ -171,3 +173,50 @@ async def test_fallback_weather_does_not_override_the_primary(
     weather.set_state("unavailable")
     await advance(hass, freezer, entry, 10)
     assert zone_data(entry, "Terrace").status == "rain_alert"
+
+
+async def test_estimate_holds_while_the_room_gets_humid(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory
+) -> None:
+    """The first estimate already counts the water that the laundry adds to the air."""
+    room = set_room(hass, "laundry", temperature=20.0, humidity=50.0)
+    entry = await setup_hub(hass, zone("Laundry", "indoor", **room))
+    await entry.runtime_data.async_start_drying("Laundry")
+    first = zone_data(entry, "Laundry").estimated_ready
+    assert first is not None
+
+    # What a closed room of 12 m² with 2 liters of water in the laundry does
+    for humidity in (58.0, 63.0, 66.0, 67.0, 68.0, 68.0):
+        set_room(hass, "laundry", temperature=20.0, humidity=humidity)
+        await advance(hass, freezer, entry, 60)
+
+    # Its air without the laundry is remembered, also after a restart
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    laundry = zone_data(entry, "Laundry")
+    assert laundry.estimated_ready is not None
+    assert abs(laundry.estimated_ready - first) < timedelta(hours=1.5)
+
+
+async def test_loads_in_one_room_slow_each_other_down(
+    hass: HomeAssistant, weather: FakeWeather
+) -> None:
+    entry = await setup_hub(
+        hass,
+        zone("Small", "indoor", **set_room(hass, "small"), room_size=8),
+        zone("Large", "indoor", **set_room(hass, "large"), room_size=40),
+        zone("Full", "indoor", **set_room(hass, "full"), room_size=40),
+    )
+    start = entry.runtime_data.async_start_drying
+    alone = (await start("Large"))["session"]["time_remaining_hours"]
+    for _ in range(3):
+        await start("Full")
+    full = zone_data(entry, "Full")
+    assert full.sessions[0].time_remaining_hours > alone * 1.3
+    assert full.estimate_normal_hours > full.sessions[0].time_remaining_hours
+    assert zone_data(entry, "Small").estimate_normal_hours > alone * 1.3
+
+    # A load that moves there would dry with the others
+    (load,) = zone_data(entry, "Large").sessions
+    to_full = next(move for move in load.move_alternatives if move.zone_name == "Full")
+    assert to_full.time_remaining_hours == pytest.approx(full.estimate_normal_hours, abs=0.2)

@@ -24,6 +24,7 @@ from .const import (
     CONF_AUTO_CALIBRATION,
     CONF_CALIBRATION_FACTOR,
     CONF_DEFAULT_LOAD_TYPE,
+    CONF_DEFAULT_SPIN_SPEED,
     CONF_DEHUMIDIFIER_ENTITY,
     CONF_FALLBACK_WEATHER_ENTITY,
     CONF_FAN_ENTITIES,
@@ -36,6 +37,7 @@ from .const import (
     CONF_OUTDOOR_HUMIDITY_SENSOR,
     CONF_OUTDOOR_TEMP_SENSOR,
     CONF_RAIN_PROB_THRESHOLD,
+    CONF_ROOM_SIZE,
     CONF_SUN_EXPOSURE,
     CONF_TEMP_SENSOR,
     CONF_UPDATE_INTERVAL,
@@ -49,13 +51,17 @@ from .const import (
     DEFAULT_HUB_NAME,
     DEFAULT_MOLD_RH_THRESHOLD,
     DEFAULT_RAIN_PROB_THRESHOLD,
+    DEFAULT_ROOM_SIZE_M2,
+    DEFAULT_SPIN_SPEED,
     DEFAULT_UPDATE_INTERVAL,
     DEFAULT_WIND_GUST_THRESHOLD,
     DOMAIN,
     LOAD_NORMAL,
     LOAD_TYPES,
     MAX_CALIBRATION_FACTOR,
+    MAX_SPIN_SPEED,
     MIN_CALIBRATION_FACTOR,
+    MIN_SPIN_SPEED,
     SUBENTRY_TYPE_ZONE,
     SUN_EXPOSURE_OPTIONS,
     SUN_FULL,
@@ -121,6 +127,15 @@ def _indoor_schema(include_meta: bool = False) -> vol.Schema:
             ),
             vol.Required(CONF_HUMIDITY_SENSOR): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="sensor", device_class="humidity")
+            ),
+            vol.Optional(CONF_ROOM_SIZE, default=DEFAULT_ROOM_SIZE_M2): selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=2,
+                    max=200,
+                    step=0.5,
+                    unit_of_measurement="m²",
+                    mode=selector.NumberSelectorMode.BOX,
+                )
             ),
             vol.Optional(CONF_WINDOW_SENSORS): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="binary_sensor", multiple=True)
@@ -259,6 +274,9 @@ class AirDryOptionsFlow(OptionsFlow):
             CONF_DEFAULT_LOAD_TYPE: self.config_entry.options.get(
                 CONF_DEFAULT_LOAD_TYPE, LOAD_NORMAL
             ),
+            CONF_DEFAULT_SPIN_SPEED: self.config_entry.options.get(
+                CONF_DEFAULT_SPIN_SPEED, DEFAULT_SPIN_SPEED
+            ),
             CONF_UPDATE_INTERVAL: self.config_entry.options.get(
                 CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL
             ),
@@ -282,6 +300,15 @@ class AirDryOptionsFlow(OptionsFlow):
                         options=list(LOAD_TYPES),
                         translation_key="load_type",
                         mode=selector.SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+                vol.Required(CONF_DEFAULT_SPIN_SPEED): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=MIN_SPIN_SPEED,
+                        max=MAX_SPIN_SPEED,
+                        step=100,
+                        unit_of_measurement="rpm",
+                        mode=selector.NumberSelectorMode.BOX,
                     )
                 ),
                 vol.Required(CONF_UPDATE_INTERVAL): selector.NumberSelector(

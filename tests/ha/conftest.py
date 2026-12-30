@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
 
 from .common import FakeWeather
+
+
+@pytest.fixture(autouse=True)
+def _start_at_night(freezer: FrozenDateTimeFactory) -> None:
+    """Start all tests at the same time, and without a sun that moves while they run."""
+    freezer.move_to("2026-01-15 06:00:00+00:00")  # 22:00 at the test home
 
 
 @pytest.fixture(autouse=True)

@@ -195,6 +195,50 @@ async def test_correcting_the_load_type(
     assert hass.states.get("select.balcony_load_type").state == "light"
 
 
+async def test_size_and_spin_speed(hass: HomeAssistant, weather: FakeWeather) -> None:
+    entry = await setup_hub(
+        hass, zone("Terrace", "outdoor"), zone("Laundry", "indoor", **set_room(hass))
+    )
+    started = async_capture_events(hass, "airdry_session_started")
+
+    async def _hours(name: str, **data: Any) -> float:
+        result = await hass.services.async_call(
+            DOMAIN,
+            "start_drying",
+            {"zone": name, "replace_existing": True, **data},
+            blocking=True,
+            return_response=True,
+        )
+        return result["session"]["time_remaining_hours"]
+
+    normal = await _hours("Terrace")
+    assert started[-1].data["load_size"] == "medium"
+    assert started[-1].data["spin_speed"] == 1200
+    assert await _hours("Terrace", spin_speed=800) > normal * 1.2
+    # Only a room gets humid from the size of a load
+    assert await _hours("Terrace", load_size="large") == normal
+    assert await _hours("Laundry", load_size="large") > await _hours("Laundry", load_size="small")
+
+    # Like the type, the size is selected for the next load, and a load can be corrected
+    selector = "select.laundry_load_size"
+    assert hass.states.get(selector).state == "small"
+    await hass.services.async_call(
+        "select", "select_option", {"entity_id": selector, "option": "large"}, blocking=True
+    )
+    (load,) = zone_data(entry, "Laundry").sessions
+    assert load.load_size == "small"
+    result = await _update_load(hass, zone="Laundry", load_size="medium", spin_speed=1600)
+    assert result["session"]["load_size"] == "medium"
+    assert result["session"]["spin_speed"] == 1600
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    (load,) = zone_data(entry, "Laundry").sessions
+    assert (load.load_size, load.spin_speed) == ("medium", 1600)
+    assert hass.states.get(selector).state == "large"
+
+    with pytest.raises(vol.Invalid):
+        await _update_load(hass, zone="Laundry", spin_speed=5000)
+
+
 async def test_corrected_load_is_announced_again(
     hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory
 ) -> None:

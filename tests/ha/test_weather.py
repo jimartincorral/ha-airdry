@@ -112,9 +112,9 @@ async def test_weather_unavailable_uses_the_sun_of_the_last_forecast(
     weather.sky = "sunny"
     weather.set_state("sunny")
     entry = await setup_hub(hass, zone("Terrace", "outdoor"))
-    before = entry.runtime_data.data.outdoor_conditions.uv_index
+    before = entry.runtime_data.data.outdoor_conditions.sun
     weather.set_state("unavailable")
     await entry.runtime_data.async_refresh()
-    after = entry.runtime_data.data.outdoor_conditions.uv_index
-    assert before > 5.0
+    after = entry.runtime_data.data.outdoor_conditions.sun
+    assert before > 0.9
     assert after == pytest.approx(before, rel=0.05)

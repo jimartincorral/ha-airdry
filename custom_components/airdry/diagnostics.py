@@ -33,4 +33,5 @@ async def async_get_config_entry_diagnostics(
             if sub.subentry_type == SUBENTRY_TYPE_ZONE
         ],
         "snapshot": coordinator.build_evaluation_payload() if coordinator.data else None,
+        "history": coordinator.build_history_payload(),
     }

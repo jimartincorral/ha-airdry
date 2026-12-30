@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, tzinfo
 from typing import Any, NamedTuple
@@ -13,6 +13,8 @@ from .const import (
     CONDITION_SUN_FACTORS,
     DEFAULT_CALIBRATION_FACTOR,
     DEFAULT_RAIN_PROB_THRESHOLD,
+    DEFAULT_ROOM_SIZE_M2,
+    DEFAULT_SPIN_SPEED,
     DEFAULT_SUN_FACTOR,
     DRY_LOAD_RAIN_LOOKAHEAD_HOURS,
     FEEDBACK_ALREADY_DRY,
@@ -21,8 +23,12 @@ from .const import (
     FEEDBACK_OPTIONS,
     FEEDBACK_STILL_DAMP,
     FORECAST_MAX_AGE_HOURS,
+    HANG_FROM_HOUR,
+    HANG_UNTIL_HOUR,
     LOAD_FACTORS,
     LOAD_NORMAL,
+    LOAD_SIZE_FACTORS,
+    LOAD_SIZE_MEDIUM,
     MAX_AUTO_CALIBRATION_FACTOR,
     MAX_CALIBRATION_FACTOR,
     MAX_CALIBRATION_SHARE_ELSEWHERE,
@@ -30,10 +36,15 @@ from .const import (
     MAX_INDOOR_HOURS,
     MAX_SIMULATION_HOURS,
     MIN_AUTO_CALIBRATION_FACTOR,
-    MIN_CALIBRATION_FACTOR,
+    MIN_EFFECTIVE_CALIBRATION_FACTOR,
+    MIN_FEEDBACK_HOURS,
+    MIN_WAIT_GAIN_HOURS,
     RAIN_CONDITIONS,
+    STILL_DAMP_NEED,
     SUN_EXPOSURE_FACTORS,
     SUN_FULL,
+    WAIT_COST,
+    WATER_AFTER_SPIN_PCT,
     WIND_EXPOSED,
     WIND_EXPOSURE_FACTORS,
     ZONE_TYPE_OUTDOOR,
@@ -60,7 +71,19 @@ _MIN_WBD_INDOOR = 0.4
 _MIN_WBD_OUTDOOR = 0.3
 _MIN_DRY_RATE = 0.8
 _REWET_RATE_PCT_H = 12.0
-_STILL_DAMP_NEED = 1.15  # Drying that a still damp load needs, relative to what it got
+_SOLAR_COEFF = 14.0  # Effective units per hour in strong summer sun
+_STRONG_SUN_WM2 = 900.0
+
+# How a room takes up the water of the laundry
+_NORMAL_LOAD_WATER_G = 2000.0
+_CEILING_HEIGHT_M = 2.5
+_MOISTURE_BUFFER = 5.0  # Walls and furniture take up water too, relative to the air
+_AIR_CHANGES_CLOSED = 1.0  # Per hour, with outdoors and the rest of the home
+_AIR_CHANGES_WINDOW = 5.0
+# m³ of air per hour that a device dries to its lowest humidity
+_DRIED_AIR_DEHUMIDIFIER = 70.0  # 250 g/h at 20 °C and 60%
+_DRIED_AIR_AC = {"dry": 115.0, "cool": 70.0}
+_LOWEST_DRIED_RH_PCT = 40.0
 
 _HOUR = timedelta(hours=1)
 # Forecast values that change steadily from one point to the next
@@ -100,6 +123,7 @@ class HourlyForecastPoint:
     wind_gust_kmh: float | None = None
     uv_index: float | None = None
     cloud_coverage_pct: float | None = None
+    sun: float = 0.0  # See sun_strength
     condition: str = ""
     precipitation_mm: float = 0.0
     precipitation_probability: float = 0.0
@@ -113,7 +137,7 @@ class OutdoorConditions:
     rh_pct: float
     wind_kmh: float = 0.0
     wind_gust_kmh: float = 0.0
-    uv_index: float = 0.0
+    sun: float = 0.0  # See sun_strength
     condition: str = ""
     is_raining: bool = False
 
@@ -132,6 +156,8 @@ class IndoorConditions:
     ac_mode: str = "off"
     fan_active: bool = False
     manual_boost_active: bool = False
+    room_size_m2: float = DEFAULT_ROOM_SIZE_M2
+    background_ah_gm3: float | None = None  # Without laundry; None if rh_pct is that
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,12 +172,22 @@ class ZoneSpec:
     calibration_factor: float = DEFAULT_CALIBRATION_FACTOR
 
 
+class Load(NamedTuple):
+    """What the model needs to know about a load."""
+
+    progress_pct: float = 0.0
+    factor: float = 1.0  # See load_factor_for
+    size: float = 1.0  # Amount of laundry, relative to a medium load
+
+
 @dataclass(slots=True)
 class SessionState:
     """Mutable state of an active drying session."""
 
     started_at: datetime
     load_type: str = LOAD_NORMAL
+    load_size: str = LOAD_SIZE_MEDIUM
+    spin_speed: int = DEFAULT_SPIN_SPEED
     progress_pct: float = 0.0
     last_tick_at: datetime | None = None
     dry_event_sent: bool = False
@@ -162,7 +198,24 @@ class SessionState:
     delivered_units: float = 0.0
     initial_units: float = 0.0  # Part of delivered_units it was started with
     units_before_move: float = 0.0  # Part of delivered_units from earlier zones
+    uncounted_units: float = 0.0  # Drying it got that didn't get it as far as expected
+    damp_units: float = 0.0  # All drying it had got when it was last found damp
+    room_ah_gm3: float | None = None  # Absolute humidity of the room without the laundry
+    # For the history. The first estimate has the hours from the start and its conditions
+    first_estimate: dict[str, float] | None = None
+    dry_at: datetime | None = None  # When it should have been dry
+    damp_at: datetime | None = None  # When it was last found damp
+    moved: bool = False
     rain_clear_since: datetime | None = None  # Not stored; a restart restarts the wait
+
+    @property
+    def load(self) -> Load:
+        """Return what the model needs to know about the load."""
+        return Load(
+            self.progress_pct,
+            load_factor_for(self.load_type, self.spin_speed),
+            LOAD_SIZE_FACTORS.get(self.load_size, 1.0),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,7 +255,7 @@ def clamp(value: float, low: float, high: float) -> float:
 
 
 def _clamp_calibration(factor: float) -> float:
-    return clamp(factor, MIN_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR)
+    return clamp(factor, MIN_EFFECTIVE_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR)
 
 
 def _temp_factor(temp_c: float) -> float:
@@ -224,13 +277,22 @@ def remaining_effective_units(progress_pct: float) -> float:
     return (_FALLING_START_PCT - p) + _FALLING_TOTAL_UNITS
 
 
+def _drying_speed(rem_units: float) -> float:
+    """Return the progress in percent that a load makes per effective unit."""
+    if rem_units <= 0.0:
+        return 0.0
+    if rem_units >= _FALLING_TOTAL_UNITS:
+        return 1.0
+    return _FALLING_MIN_FACTOR * math.exp(_FALLING_SLOPE * rem_units / _FALLING_SPAN)
+
+
 def progress_from_remaining_units(rem_units: float) -> float:
     """Invert remaining_effective_units back to a 0-100% progress percentage."""
     if rem_units <= 0.0:
         return 100.0
     if rem_units >= _FALLING_TOTAL_UNITS:
         return clamp(_FALLING_START_PCT - (rem_units - _FALLING_TOTAL_UNITS), 0.0, _FALLING_START_PCT)
-    g = _FALLING_MIN_FACTOR * math.exp(_FALLING_SLOPE * rem_units / _FALLING_SPAN)
+    g = _drying_speed(rem_units)
     return clamp(
         _FALLING_START_PCT + (_FALLING_SPAN / _FALLING_SLOPE) * (1.0 - g),
         _FALLING_START_PCT,
@@ -240,8 +302,19 @@ def progress_from_remaining_units(rem_units: float) -> float:
 
 # How far a load can be at most if it is still damp
 STILL_DAMP_PROGRESS_PCT = progress_from_remaining_units(
-    TOTAL_EFFECTIVE_UNITS * (1.0 - 1.0 / _STILL_DAMP_NEED)
+    TOTAL_EFFECTIVE_UNITS * (1.0 - 1.0 / STILL_DAMP_NEED)
 )
+
+
+def _wet_bulb(temp_c: float, rh_pct: float) -> float:
+    """Return the wet-bulb temperature in °C, as approximated by Stull (2011)."""
+    return (
+        temp_c * math.atan(0.151977 * math.sqrt(rh_pct + 8.313659))
+        + math.atan(temp_c + rh_pct)
+        - math.atan(rh_pct - 1.676331)
+        + 0.00391838 * (rh_pct ** 1.5) * math.atan(0.023101 * rh_pct)
+        - 4.686035
+    )
 
 
 def compute_psychrometrics(temp_c: float, rh_pct: float) -> Psychrometrics:
@@ -250,18 +323,11 @@ def compute_psychrometrics(temp_c: float, rh_pct: float) -> Psychrometrics:
     es = _MAGNUS_A * math.exp((_MAGNUS_B * temp_c) / (temp_c + _MAGNUS_C))
     ea = es * (rh / 100.0)
     vpd = max(0.0, es - ea)
-    ah = (2167.0 * ea) / (temp_c + 273.15)
+    ah = _absolute_humidity(temp_c, rh)
     gamma = math.log(rh / 100.0) + (_MAGNUS_B * temp_c) / (_MAGNUS_C + temp_c)
     dew_point = (_MAGNUS_C * gamma) / (_MAGNUS_B - gamma)
 
-    # Stull (2011) empirical wet-bulb temperature approximation (°C)
-    wet_bulb = (
-        temp_c * math.atan(0.151977 * math.sqrt(rh + 8.313659))
-        + math.atan(temp_c + rh)
-        - math.atan(rh - 1.676331)
-        + 0.00391838 * (rh ** 1.5) * math.atan(0.023101 * rh)
-        - 4.686035
-    )
+    wet_bulb = _wet_bulb(temp_c, rh)
     wet_bulb_depression = max(0.0, temp_c - wet_bulb)
 
     return Psychrometrics(
@@ -281,26 +347,29 @@ def compute_indoor_rate(
     cond: IndoorConditions,
     calibration_factor: float = DEFAULT_CALIBRATION_FACTOR,
 ) -> float:
-    """Compute indoor drying rate (effective units of normal load per hour)."""
-    psy = compute_psychrometrics(cond.temp_c, cond.rh_pct)
-    delta_ah = psy.absolute_humidity_gm3 - cond.outdoor_ah_gm3
+    """Compute indoor drying rate (effective units of normal load per hour).
 
-    f_air = 1.00
-    if cond.window_open:
-        f_air = 1.30 if delta_ah > 0.5 else 1.12
+    Windows and devices only count for the air they move over the laundry. The water they
+    remove shows in the humidity, which is measured, or simulated for later hours.
+    """
+    return _indoor_rate(cond, cond.rh_pct, calibration_factor)
 
-    # Combine active drying equipment with a physical cap to avoid runaway estimates
+
+def _indoor_rate(cond: IndoorConditions, rh_pct: float, calibration_factor: float) -> float:
+    """Return compute_indoor_rate at another humidity. Simulations call it very often."""
+    rh = clamp(rh_pct, 1.0, 100.0)
+    f_air = 1.12 if cond.window_open else 1.00
+
     f_equip = 1.00
     if cond.dehumidifier_active:
-        f_equip *= 1.80
-    if cond.ac_mode == "dry":
-        f_equip *= 1.65
-    elif cond.ac_mode in {"heat", "cool", "heat_cool", "fan_only"}:
+        f_equip *= 1.15
+    if cond.ac_mode in {"dry", "heat", "cool", "heat_cool", "fan_only"}:
         f_equip *= 1.45
     if cond.fan_active or cond.manual_boost_active:
         f_equip *= 1.55
     f_equip = min(f_equip, 2.55)
 
+    # A heater only counts as active until the room is warm, so this is for the heat to come
     f_heat = 1.12 if (cond.heater_active and cond.heating_schedule_on) else 1.00
 
     any_air_assist = (
@@ -310,11 +379,11 @@ def compute_indoor_rate(
         or cond.dehumidifier_active
         or cond.ac_mode != "off"
     )
-    f_stagnation = 0.85 if (psy.rh_pct >= 75.0 and not any_air_assist) else 1.00
+    f_stagnation = 0.85 if (rh >= 75.0 and not any_air_assist) else 1.00
 
     rate = (
         _INDOOR_BASE_COEFF
-        * max(psy.wet_bulb_depression_c, _MIN_WBD_INDOOR)
+        * max(cond.temp_c - _wet_bulb(cond.temp_c, rh), _MIN_WBD_INDOOR)
         * _temp_factor(cond.temp_c)
         * f_air
         * f_equip
@@ -329,7 +398,7 @@ def compute_outdoor_rate(
     temp_c: float,
     rh_pct: float,
     wind_kmh: float,
-    uv_index: float,
+    sun: float,
     is_raining: bool,
     zone_type: str = ZONE_TYPE_OUTDOOR,
     wind_exposure: str = WIND_EXPOSED,
@@ -360,31 +429,37 @@ def compute_outdoor_rate(
             return 0.0
         return max(_MIN_DRY_RATE, 0.65 * base * cal)
 
-    solar = min(14.0, max(0.0, uv_index) * 1.8) * sun_factor_exp
+    solar = _SOLAR_COEFF * clamp(sun, 0.0, 1.0) * sun_factor_exp
     return max(_MIN_DRY_RATE, (base + solar) * cal)
 
 
-def sunlight_uv(
+def sun_strength(
     sun_elevation: float,
     condition: str,
     cloud_coverage_pct: float | None = None,
     reported_uv: float | None = None,
 ) -> float:
-    """Return the UV index that gets through the clouds, as a measure of the sun's strength.
+    """Return the heat of the sun that gets through the clouds, 1 being strong summer sun.
 
-    It is worked out from the height of the sun, because some weather providers report no
-    UV index, and others, such as Met.no, that of a clear sky. A lower reported one counts.
+    It is worked out from the height of the sun. The UV index is no measure of it, because
+    it drops much more than the heat when the sun is low. Some weather providers don't
+    report one either, and others, such as Met.no, report that of a clear sky. One that is
+    lower than in a clear sky still tells how much the clouds let through.
     """
     if sun_elevation <= 0.0:
         return 0.0
-    # Clear sky: Madronich (2007). Clouds: Kasten and Czeplak (1980).
-    clear_sky_uv = 12.5 * math.sin(math.radians(sun_elevation)) ** 2.42
+    sin_elevation = math.sin(math.radians(sun_elevation))
+    # Clear sky: Haurwitz (1945). Clouds: Kasten and Czeplak (1980).
+    clear_sky_wm2 = 1098.0 * sin_elevation * math.exp(-0.057 / sin_elevation)
     if cloud_coverage_pct is not None:
         sun_factor = 1.0 - 0.75 * (clamp(cloud_coverage_pct, 0.0, 100.0) / 100.0) ** 3.4
     else:
         sun_factor = CONDITION_SUN_FACTORS.get(condition, DEFAULT_SUN_FACTOR)
-    uv_index = clear_sky_uv * sun_factor
-    return uv_index if reported_uv is None else clamp(reported_uv, 0.0, uv_index)
+    if reported_uv is not None:
+        # Madronich (2007). Reported values can be rounded down by up to 0.5.
+        clear_sky_uv = 12.5 * sin_elevation**2.42
+        sun_factor = min(sun_factor, (max(0.0, reported_uv) + 0.5) / clear_sky_uv)
+    return min(1.0, clear_sky_wm2 / _STRONG_SUN_WM2) * sun_factor
 
 
 def upcoming_forecast(
@@ -524,14 +599,14 @@ def _outdoor_rate(
     temp_c: float,
     rh_pct: float,
     wind_kmh: float,
-    uv_index: float,
+    sun: float,
     is_raining: bool,
 ) -> float:
     return compute_outdoor_rate(
         temp_c=temp_c,
         rh_pct=rh_pct,
         wind_kmh=wind_kmh,
-        uv_index=uv_index,
+        sun=sun,
         is_raining=is_raining,
         zone_type=zone.zone_type,
         wind_exposure=zone.wind_exposure,
@@ -548,7 +623,7 @@ def _current_outdoor_rate(
         temp_c=current.temp_c,
         rh_pct=current.rh_pct,
         wind_kmh=current.wind_kmh,
-        uv_index=current.uv_index,
+        sun=current.sun,
         is_raining=current.is_raining if is_raining is None else is_raining,
     )
 
@@ -618,7 +693,7 @@ def _outdoor_steps(
                 start=start,
                 hours=step_h,
                 rate_pct_h=_current_outdoor_rate(
-                    replace(current, uv_index=0.0, is_raining=False), zone
+                    replace(current, sun=0.0, is_raining=False), zone
                 ),
                 is_rain=False,
                 rain_prob=0.0,
@@ -638,7 +713,7 @@ def _outdoor_steps(
                     temp_c=point.temp_c + bias_t * weight,
                     rh_pct=clamp(rh_base + bias_rh * weight, 10.0, 100.0),
                     wind_kmh=wind,
-                    uv_index=point.uv_index or 0.0,
+                    sun=point.sun,
                     is_raining=is_rain,
                 ),
                 is_rain=is_rain,
@@ -658,9 +733,11 @@ def simulate_outdoor_drying(
     zone: ZoneSpec,
     rain_prob_threshold: int = DEFAULT_RAIN_PROB_THRESHOLD,
     now_dt: datetime | None = None,
+    load_factor: float = 1.0,
 ) -> OutdoorSimulationResult:
     """Simulate hour-by-hour outdoor drying for 48 hours.
 
+    Rain makes a load in the open air wetter, as it does in advance_progress.
     If the load needs longer, the rest is estimated at the average rate of those hours.
     """
     ref_now = now_dt or (forecast[0].dt if forecast else datetime.now().astimezone())
@@ -702,7 +779,9 @@ def simulate_outdoor_drying(
             first_rain_in_hours = round(elapsed_hours)
             first_rain_at = step.forecast_dt
             first_rain_prob = round(step.rain_prob)
-        if step.rate_pct_h > 0.0:
+        if step.is_rain and zone.zone_type == ZONE_TYPE_OUTDOOR:
+            rem = _units_after_rain(rem, load_factor, step.hours)
+        elif step.rate_pct_h > 0.0:
             if rem <= step.rate_pct_h * step.hours:
                 elapsed_hours += rem / step.rate_pct_h
                 completed = True
@@ -726,6 +805,14 @@ def simulate_outdoor_drying(
     )
 
 
+def _units_after_rain(rem_units: float, load_factor: float, hours: float) -> float:
+    """Return the remaining units of a normal load after rain on a load of a type."""
+    progress = progress_from_remaining_units(rem_units / load_factor)
+    return (
+        remaining_effective_units(max(0.0, progress - _REWET_RATE_PCT_H * hours)) * load_factor
+    )
+
+
 def hours_at_rate(remaining_units_normal: float, rate_normal_pct_h: float) -> float:
     """Return the hours to deliver the remaining effective units at a constant rate."""
     if remaining_units_normal <= 0.0:
@@ -740,15 +827,33 @@ def ready_at(now_dt: datetime, hours: float) -> datetime | None:
     return now_dt + timedelta(hours=hours) if hours < MAX_ESTIMATE_HOURS else None
 
 
-def load_factor_for(load_type: str) -> float:
-    """Return the drying duration multiplier for the given load type."""
-    return LOAD_FACTORS.get(load_type, 1.0)
+def load_factor_for(load_type: str, spin_speed: float = DEFAULT_SPIN_SPEED) -> float:
+    """Return how long a load takes, relative to a normal one at the default spin speed.
+
+    Drying takes as long as there is water to remove.
+    """
+    return (
+        LOAD_FACTORS.get(load_type, 1.0)
+        * _water_after_spin(spin_speed)
+        / _water_after_spin(DEFAULT_SPIN_SPEED)
+    )
+
+
+def _water_after_spin(spin_speed: float) -> float:
+    """Return the water left in % of the dry weight, interpolated between known speeds."""
+    slowest, water = WATER_AFTER_SPIN_PCT[0]
+    for faster, less_water in WATER_AFTER_SPIN_PCT[1:]:
+        if spin_speed <= faster:
+            share = max(0.0, (spin_speed - slowest) / (faster - slowest))
+            return water + (less_water - water) * share
+        slowest, water = faster, less_water
+    return water
 
 
 def advance_progress(
     current_progress: float,
     rate_normal_pct_h: float,
-    load_type: str,
+    load_factor: float,
     delta_minutes: float,
     is_getting_wet: bool = False,
 ) -> float:
@@ -759,7 +864,6 @@ def advance_progress(
     delta_hours = delta_minutes / 60.0
     if is_getting_wet:
         return max(0.0, progress - _REWET_RATE_PCT_H * delta_hours)
-    load_factor = load_factor_for(load_type)
     u_now = remaining_effective_units(progress)
     u_next = max(0.0, u_now - (max(0.0, rate_normal_pct_h) / load_factor) * delta_hours)
     return progress_from_remaining_units(u_next)
@@ -767,13 +871,13 @@ def advance_progress(
 
 def compute_delivered_units_step(
     rate_normal_pct_h: float,
-    load_type: str,
+    load_factor: float,
     delta_minutes: float,
 ) -> float:
     """Return effective drying units accumulated during delta_minutes."""
     if delta_minutes <= 0.0:
         return 0.0
-    return (max(0.0, rate_normal_pct_h) / load_factor_for(load_type)) * (delta_minutes / 60.0)
+    return (max(0.0, rate_normal_pct_h) / load_factor) * (delta_minutes / 60.0)
 
 
 def advance_session(
@@ -783,10 +887,11 @@ def advance_session(
     is_getting_wet: bool = False,
 ) -> None:
     """Apply delta_minutes of drying, or of rain on the load, to a session."""
+    load_factor = session.load.factor
     session.progress_pct = advance_progress(
         session.progress_pct,
         rate_normal_pct_h,
-        session.load_type,
+        load_factor,
         delta_minutes,
         is_getting_wet=is_getting_wet,
     )
@@ -794,14 +899,21 @@ def advance_session(
         _forget_undone_drying(session)
     else:
         session.delivered_units += compute_delivered_units_step(
-            rate_normal_pct_h, session.load_type, delta_minutes
+            rate_normal_pct_h, load_factor, delta_minutes
         )
 
 
-def set_back_damp_load(session: SessionState) -> None:
-    """Set back the progress of a load that is still damp, if it should be drier by now."""
+def set_back_damp_load(session: SessionState, calibration_change: float = 1.0) -> None:
+    """Set back the progress of a load that is still damp, if it should be drier by now.
+
+    The load did get all that drying, so it is kept for calibration, in units of the
+    zone's factor after it changed.
+    """
+    all_units = (session.delivered_units + session.uncounted_units) * calibration_change
     session.progress_pct = min(session.progress_pct, STILL_DAMP_PROGRESS_PCT)
     _forget_undone_drying(session)
+    session.damp_units = all_units
+    session.uncounted_units = max(0.0, all_units - session.delivered_units)
 
 
 def _forget_undone_drying(session: SessionState) -> None:
@@ -819,19 +931,30 @@ def _forget_undone_drying(session: SessionState) -> None:
         session.dry_event_sent = False
 
 
-def correct_load_type(session: SessionState, load_type: str) -> None:
-    """Change the type of a load as if it had been this type from the start.
+def correct_load(
+    session: SessionState,
+    load_type: str | None = None,
+    load_size: str | None = None,
+    spin_speed: int | None = None,
+) -> None:
+    """Change what a load is as if it had been that from the start.
 
-    The same drying gets a thicker load less far. The progress it was started with
-    was given in percent, so that stays.
+    The same drying gets a thicker or wetter load less far. The progress it was started
+    with was given in percent, so that stays.
     """
-    if load_type == session.load_type:
+    old_factor = session.load.factor
+    session.load_type = load_type or session.load_type
+    session.load_size = load_size or session.load_size
+    session.spin_speed = spin_speed or session.spin_speed
+    ratio = old_factor / session.load.factor
+    if ratio == 1.0:
         return
-    ratio = load_factor_for(session.load_type) / load_factor_for(load_type)
     initial = session.initial_units
-    session.load_type = load_type
     session.delivered_units = initial + (session.delivered_units - initial) * ratio
     session.units_before_move = initial + max(0.0, session.units_before_move - initial) * ratio
+    session.uncounted_units *= ratio
+    if session.damp_units:
+        session.damp_units = initial + max(0.0, session.damp_units - initial) * ratio
     session.progress_pct = progress_from_remaining_units(
         TOTAL_EFFECTIVE_UNITS - session.delivered_units
     )
@@ -845,11 +968,16 @@ def compute_calibration_update(
     feedback: str,
     elapsed_hours: float,
     units_elsewhere: float = 0.0,
+    uncounted_units: float = 0.0,
+    damp_units: float = 0.0,
 ) -> CalibrationUpdateResult:
     """Update auto-calibration factor using censoring-safe finish feedback.
 
     units_elsewhere is the part of delivered_units from other zones. Feedback on a
     load that dried substantially elsewhere says little about this zone.
+
+    uncounted_units is drying that the load got on top of delivered_units, and damp_units
+    all it had got when it was last found damp.
     """
     cur = clamp(current_factor, MIN_AUTO_CALIBRATION_FACTOR, MAX_AUTO_CALIBRATION_FACTOR)
     cur_r = round(cur, 3)
@@ -857,16 +985,20 @@ def compute_calibration_update(
     if feedback == FEEDBACK_NONE or feedback not in FEEDBACK_OPTIONS:
         return CalibrationUpdateResult(False, "no_feedback", cur_r, cur_r)
 
-    if elapsed_hours < 0.5 or delivered_units < 10.0:
+    if elapsed_hours < MIN_FEEDBACK_HOURS or delivered_units < 10.0:
         return CalibrationUpdateResult(False, "session_too_short", cur_r, cur_r)
 
     if units_elsewhere > delivered_units * MAX_CALIBRATION_SHARE_ELSEWHERE:
         return CalibrationUpdateResult(False, "dried_in_several_zones", cur_r, cur_r)
 
     ratio = delivered_units / TOTAL_EFFECTIVE_UNITS
+    all_units = delivered_units + uncounted_units
 
     if feedback == FEEDBACK_JUST_RIGHT:
-        implied = clamp(TOTAL_EFFECTIVE_UNITS / delivered_units, 0.55, 1.80)
+        # A dry load may have been dry for hours. Only one that was damp when it should
+        # have been dry shows that the zone is slower.
+        needed = min(all_units, max(TOTAL_EFFECTIVE_UNITS, damp_units * STILL_DAMP_NEED))
+        implied = clamp(TOTAL_EFFECTIVE_UNITS / needed, 0.50, 1.80)
         target = cur * implied
         cand = cur + 0.25 * (target - cur)
         new_f = clamp(cand, cur * 0.88, cur * 1.12)
@@ -875,7 +1007,7 @@ def compute_calibration_update(
 
     if feedback == FEEDBACK_ALREADY_DRY:
         # Left-censored: NEVER decreases factor (user may simply have checked late).
-        if ratio >= 0.88:
+        if all_units >= TOTAL_EFFECTIVE_UNITS * 0.88:
             return CalibrationUpdateResult(False, "consistent_with_model", cur_r, cur_r)
         implied = min(1.50, TOTAL_EFFECTIVE_UNITS / delivered_units)
         target = cur * implied
@@ -888,7 +1020,7 @@ def compute_calibration_update(
         # Right-censored: NEVER increases factor (clothes still need more time).
         if ratio <= 0.88:
             return CalibrationUpdateResult(False, "consistent_with_model", cur_r, cur_r)
-        implied = max(0.60, TOTAL_EFFECTIVE_UNITS / (delivered_units * _STILL_DAMP_NEED))
+        implied = max(0.50, TOTAL_EFFECTIVE_UNITS / (all_units * STILL_DAMP_NEED))
         target = cur * implied
         cand = cur + 0.20 * (target - cur)
         new_f = clamp(cand, cur * 0.90, cur)
@@ -1034,47 +1166,115 @@ def build_indoor_schedule_from_conditions(
     local_tz: tzinfo | None = None,
     weekly_blocks: WeeklyScheduleBlocks | None = None,
     next_event: datetime | None = None,
+    loads: Sequence[Load] = (),
 ) -> list[ScheduleSlot]:
-    """Build indoor drying rate slots reflecting heating schedule shut-offs and turn-ons."""
-    if not cond.heater_active or (weekly_blocks is None and next_event is None):
-        rate = compute_indoor_rate(cond, calibration_factor)
-        return build_indoor_schedule(rate, now_dt, template_schedule=template_schedule)
+    """Build drying rate slots for a room with the given loads.
 
+    The water that leaves the loads makes the room more humid, which slows all of them
+    down, until air exchange and devices remove as much. Scheduled heating changes the
+    temperature.
+    """
     if template_schedule is not None:
         grid = [(dt, step_h) for dt, step_h, _, _ in template_schedule]
     else:
         grid = _indoor_grid(now_dt)
 
-    psy_now = compute_psychrometrics(cond.temp_c, cond.rh_pct)
-    ea_now = psy_now.actual_vapor_pressure_kpa
+    scheduled = cond.heater_active and (weekly_blocks is not None or next_event is not None)
+    ah = _absolute_humidity(cond.temp_c, cond.rh_pct)
+    background_ah = ah if cond.background_ah_gm3 is None else cond.background_ah_gm3
+    remaining = [
+        (remaining_effective_units(progress), factor, size) for progress, factor, size in loads
+    ]
     hours_in_flipped_state = 0.0
     slots: list[ScheduleSlot] = []
+    steady_rate: float | None = None
+    saturated_ah = _absolute_humidity(cond.temp_c, 100.0)
+    start_rate = _indoor_rate(cond, cond.rh_pct, calibration_factor)
 
     for slot_dt, step_h in grid:
-        mid_dt = slot_dt + timedelta(hours=step_h / 2.0)
-        slot_on = is_schedule_on_at(
-            mid_dt, local_tz, weekly_blocks, cond.heating_schedule_on, next_event
-        )
-        if slot_on == cond.heating_schedule_on:
-            hours_in_flipped_state = 0.0
-            slot_cond = cond
-        else:
-            hours_in_flipped_state += step_h
-            if not slot_on:
-                cool_delta = 1.5 * (1.0 - math.exp(-hours_in_flipped_state / 2.5))
-                t_slot = max(14.0, cond.temp_c - cool_delta)
-            else:
-                warm_delta = 1.5 * (1.0 - math.exp(-hours_in_flipped_state / 2.0))
-                t_slot = min(25.0, cond.temp_c + warm_delta)
-            es_slot = _MAGNUS_A * math.exp((_MAGNUS_B * t_slot) / (t_slot + _MAGNUS_C))
-            rh_slot = clamp((ea_now / es_slot) * 100.0, 10.0, 95.0)
-            slot_cond = replace(
-                cond, temp_c=t_slot, rh_pct=rh_slot, heating_schedule_on=slot_on
+        if steady_rate is not None:
+            slots.append((slot_dt, step_h, steady_rate, False))
+            continue
+        slot_cond = cond
+        if scheduled:
+            mid_dt = slot_dt + timedelta(hours=step_h / 2.0)
+            slot_on = is_schedule_on_at(
+                mid_dt, local_tz, weekly_blocks, cond.heating_schedule_on, next_event
             )
-        rate_slot = compute_indoor_rate(slot_cond, calibration_factor)
-        slots.append((slot_dt, step_h, rate_slot, False))
+            if slot_on == cond.heating_schedule_on:
+                hours_in_flipped_state = 0.0
+            else:
+                hours_in_flipped_state += step_h
+                if not slot_on:
+                    cool_delta = 1.5 * (1.0 - math.exp(-hours_in_flipped_state / 2.5))
+                    t_slot = max(14.0, cond.temp_c - cool_delta)
+                else:
+                    warm_delta = 1.5 * (1.0 - math.exp(-hours_in_flipped_state / 2.0))
+                    t_slot = min(25.0, cond.temp_c + warm_delta)
+                slot_cond = replace(cond, temp_c=t_slot, heating_schedule_on=slot_on)
+            saturated_ah = _absolute_humidity(slot_cond.temp_c, 100.0)
+            start_rate = _indoor_rate(slot_cond, 100.0 * ah / saturated_ah, calibration_factor)
+
+        start_ah = ah
+        evaporation_gh = (
+            start_rate
+            * sum(_drying_speed(units) * size for units, _, size in remaining)
+            * _NORMAL_LOAD_WATER_G
+            / 100.0
+        )
+        ah = _room_humidity_after(
+            slot_cond, ah, saturated_ah, background_ah, evaporation_gh, step_h
+        )
+        end_rate = _indoor_rate(slot_cond, 100.0 * ah / saturated_ah, calibration_factor)
+        rate = (start_rate + end_rate) / 2.0
+        remaining = [
+            (max(0.0, units - rate * step_h / factor), factor, size)
+            for units, factor, size in remaining
+        ]
+        slots.append((slot_dt, step_h, rate, False))
+        if not scheduled and abs(ah - start_ah) < 0.005 and not any(units for units, _, _ in remaining):
+            steady_rate = end_rate
+        start_rate = end_rate
 
     return slots
+
+
+def _absolute_humidity(temp_c: float, rh_pct: float) -> float:
+    """Return the water in the air in g/m³."""
+    es = _MAGNUS_A * math.exp((_MAGNUS_B * temp_c) / (temp_c + _MAGNUS_C))
+    return 2167.0 * es * (rh_pct / 100.0) / (temp_c + 273.15)
+
+
+def _room_humidity_after(
+    cond: IndoorConditions,
+    ah_gm3: float,
+    saturated_ah_gm3: float,
+    background_ah_gm3: float,
+    evaporation_gh: float,
+    hours: float,
+) -> float:
+    """Return the absolute humidity of a room some hours later.
+
+    Each source and sink pulls the room towards its own humidity: air exchange towards
+    that without laundry, a drying device towards the lowest it reaches, and the laundry
+    towards saturation, where nothing evaporates anymore.
+    """
+    volume_m3 = cond.room_size_m2 * _CEILING_HEIGHT_M
+    air_changes = _AIR_CHANGES_WINDOW if cond.window_open else _AIR_CHANGES_CLOSED
+    pulls = [(air_changes * volume_m3, background_ah_gm3)]
+    lowest_ah = saturated_ah_gm3 * _LOWEST_DRIED_RH_PCT / 100.0
+    if ah_gm3 > lowest_ah:
+        dried_air = _DRIED_AIR_AC.get(cond.ac_mode, 0.0)
+        if cond.dehumidifier_active:
+            dried_air += _DRIED_AIR_DEHUMIDIFIER
+        pulls.append((dried_air, lowest_ah))
+    room_left = max(saturated_ah_gm3 - ah_gm3, 0.02 * saturated_ah_gm3)
+    pulls.append((evaporation_gh / room_left, saturated_ah_gm3))
+
+    total_m3h = sum(m3h for m3h, _ in pulls)
+    target = sum(m3h * ah for m3h, ah in pulls) / total_m3h
+    decay = math.exp(-total_m3h * hours / (volume_m3 * _MOISTURE_BUFFER))
+    return target + (ah_gm3 - target) * decay
 
 
 def estimate_indoor_schedule_hours(
@@ -1092,9 +1292,13 @@ def _simulate_schedule(
     schedule: list[ScheduleSlot],
     start_idx: int,
     outdoor_open_air: bool,
+    load_factor: float = 1.0,
+    slowdown: Sequence[float] = (),
 ) -> tuple[float, bool]:
     """Return the hours to dry from a slot on, and whether rain comes first.
 
+    slowdown has the share of the schedule's rate that is left in each slot after the load
+    arrives, because it makes the room humid.
     If the schedule ends first, the rest is estimated at its average rate.
     """
     if rem_units <= 0.0:
@@ -1102,9 +1306,12 @@ def _simulate_schedule(
     rem = rem_units
     hours = 0.0
     hit_rain = False
-    for _, step_h, rate_h, is_rain in schedule[start_idx:]:
+    for i, (_, step_h, rate_h, is_rain) in enumerate(schedule[start_idx:]):
+        if i < len(slowdown):
+            rate_h *= slowdown[i]
         if outdoor_open_air and is_rain:
             hit_rain = True
+            rem = _units_after_rain(rem, load_factor, step_h)
         if rate_h > 0.0 and rem <= rate_h * step_h:
             return hours + rem / rate_h, hit_rain
         rem -= max(0.0, rate_h) * step_h
@@ -1113,6 +1320,117 @@ def _simulate_schedule(
     delivered = sum(max(0.0, rate_h) * step_h for _, step_h, rate_h, _ in schedule)
     average_rate = delivered / total_hours if total_hours > 0.0 else 0.0
     return min(MAX_ESTIMATE_HOURS, hours + hours_at_rate(rem, average_rate)), hit_rain
+
+
+@dataclass(frozen=True, slots=True)
+class StartOption:
+    """A time and place to hang a new load."""
+
+    zone_id: str
+    zone_name: str
+    start: datetime
+    wait_hours: float  # 0 to hang it now
+    drying_hours: float
+
+    @property
+    def cost(self) -> float:
+        """Return the hours to compare options by. Waiting counts less than drying."""
+        return self.drying_hours + WAIT_COST * self.wait_hours
+
+    @property
+    def estimated_ready(self) -> datetime:
+        """Return when the load would be dry."""
+        return self.start + timedelta(hours=self.drying_hours)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "zone_id": self.zone_id,
+            "zone_name": self.zone_name,
+            "now": self.wait_hours == 0.0,
+            "start": self.start.isoformat(),
+            "drying_hours": round(self.drying_hours, 1),
+            "estimated_ready": self.estimated_ready.isoformat(),
+        }
+
+
+def hourly_slots(now_dt: datetime, local_tz: tzinfo) -> list[ScheduleSlot]:
+    """Return the rest of this hour and the whole hours after it, for 48 hours."""
+    local = now_dt.astimezone(local_tz)
+    hour_start = now_dt - timedelta(
+        minutes=local.minute, seconds=local.second, microseconds=local.microsecond
+    )
+    return [
+        (now_dt, (hour_start + _HOUR - now_dt) / _HOUR, 0.0, False),
+        *((hour_start + i * _HOUR, 1.0, 0.0, False) for i in range(1, MAX_SIMULATION_HOURS)),
+    ]
+
+
+def schedule_slowdown(
+    schedule_with_load: list[ScheduleSlot], schedule_without_load: list[ScheduleSlot]
+) -> list[float]:
+    """Return the share of a room's drying rate that is left in each slot with one more load."""
+    return [
+        with_load / without_load
+        for (_, _, with_load, _), (_, _, without_load, _) in zip(
+            schedule_with_load, schedule_without_load, strict=True
+        )
+    ]
+
+
+def find_start_options(
+    spec: ZoneSpec,
+    schedule: list[ScheduleSlot],
+    load: Load,
+    *,
+    hours_now: float,
+    known_until: datetime,
+    local_tz: tzinfo,
+    slowdown: Sequence[float] = (),
+) -> list[StartOption]:
+    """Return hanging a load in a zone now, and at the best later time.
+
+    Either is left out if rain would reach the load. Later ones also have to be dry by
+    known_until, where the forecast ends, and not start at night.
+    """
+    units = remaining_effective_units(load.progress_pct) * load.factor
+    open_air = spec.zone_type == ZONE_TYPE_OUTDOOR
+    now_dt = schedule[0][0]
+    now_option: StartOption | None = None
+    later: list[StartOption] = []
+    for index, (start, _, _, _) in enumerate(schedule):
+        if start >= known_until and index:
+            break
+        if index and not HANG_FROM_HOUR <= start.astimezone(local_tz).hour < HANG_UNTIL_HOUR:
+            continue
+        hours, rain = _simulate_schedule(
+            units, schedule, index, open_air, load.factor, slowdown
+        )
+        if rain:
+            continue
+        option = StartOption(
+            zone_id=spec.zone_id,
+            zone_name=spec.name,
+            start=start,
+            wait_hours=(start - now_dt) / _HOUR,
+            drying_hours=hours if index else hours_now,
+        )
+        if index and option.estimated_ready <= known_until:
+            later.append(option)
+        elif not index and hours_now < MAX_ESTIMATE_HOURS:
+            now_option = option
+    best_later = min(later, key=lambda option: option.cost, default=None)
+    return [option for option in (now_option, best_later) if option is not None]
+
+
+def choose_start(options: Iterable[StartOption]) -> StartOption | None:
+    """Return the best option. Waiting has to be clearly better than hanging it now."""
+    ranked = sorted(options, key=lambda option: option.cost)
+    if not ranked:
+        return None
+    now = next((option for option in ranked if option.wait_hours == 0.0), None)
+    if now is not None and now.cost - ranked[0].cost < MIN_WAIT_GAIN_HOURS:
+        return now
+    return ranked[0]
 
 
 def _optimize_move_timing(
@@ -1124,6 +1442,8 @@ def _optimize_move_timing(
     dst_open_air: bool,
     src_open_air: bool,
     now_dt: datetime,
+    load_factor: float,
+    dst_slowdown: Sequence[float] = (),
 ) -> tuple[str, datetime | None, float | None, float | None, datetime | None, float]:
     if not src_schedule or not dst_schedule:
         return "not_needed", None, None, None, None, 0.0
@@ -1141,7 +1461,9 @@ def _optimize_move_timing(
     for k in range(max_k):
         if rem_src <= 0.0 or elapsed_src >= stay_hours:
             break
-        hrs_dst, dst_rain = _simulate_schedule(rem_src, dst_schedule, k, dst_open_air)
+        hrs_dst, dst_rain = _simulate_schedule(
+            rem_src, dst_schedule, k, dst_open_air, load_factor, dst_slowdown
+        )
         total_k = elapsed_src + hrs_dst
         if not (dst_open_air and dst_rain):
             if k == 0:
@@ -1164,14 +1486,17 @@ def _optimize_move_timing(
                     best_total = total_k
                     best_elapsed = elapsed_src
                     best_dt = src_schedule[k][0]
-        _, step_h, rate_h, _ = src_schedule[k]
-        rem_src = max(0.0, rem_src - max(0.0, rate_h) * step_h)
+        _, step_h, rate_h, is_rain = src_schedule[k]
+        if src_open_air and is_rain:
+            rem_src = _units_after_rain(rem_src, load_factor, step_h)
+        else:
+            rem_src = max(0.0, rem_src - max(0.0, rate_h) * step_h)
         elapsed_src += step_h
 
     if best_k is None or best_total is None or best_elapsed is None:
         return "not_needed", None, None, None, None, 0.0
 
-    _, src_rains = _simulate_schedule(rem_units, src_schedule, 0, src_open_air)
+    _, src_rains = _simulate_schedule(rem_units, src_schedule, 0, src_open_air, load_factor)
     saving = round(stay_hours - best_total, 1)
     if saving < 0.3 and not src_rains:
         return "not_needed", None, None, None, None, 0.0
@@ -1204,16 +1529,21 @@ def compute_move_alternative_indoor(
     dst_spec: ZoneSpec,
     dst_rate_pct_h: float,
     progress_pct: float,
-    load_type: str,
+    load_factor: float,
     current_remaining_hours: float,
     now_dt: datetime,
     src_schedule: list[ScheduleSlot] | None = None,
     src_open_air: bool = False,
     dst_schedule: list[ScheduleSlot] | None = None,
     dst_boost_schedule: list[ScheduleSlot] | None = None,
+    dst_schedule_without_load: list[ScheduleSlot] | None = None,
 ) -> MoveAlternative:
-    """Estimate remaining time and best move hour if a load moves to an indoor zone."""
-    rem_units = remaining_effective_units(progress_pct) * load_factor_for(load_type)
+    """Estimate remaining time and best move hour if a load moves to an indoor zone.
+
+    dst_schedule is for a move now. Until a later move, the room stays as in
+    dst_schedule_without_load, which has the same slots.
+    """
+    rem_units = remaining_effective_units(progress_pct) * load_factor
     if dst_schedule is not None:
         alt_hours_raw = estimate_indoor_schedule_hours(rem_units, dst_schedule)
     else:
@@ -1235,6 +1565,10 @@ def compute_move_alternative_indoor(
             if dst_schedule is not None
             else build_indoor_schedule(dst_rate_pct_h, now_dt, template_schedule=src_schedule)
         )
+        slowdown: list[float] = []
+        if dst_schedule_without_load is not None:
+            slowdown = schedule_slowdown(eff_dst_sched, dst_schedule_without_load)
+            eff_dst_sched = dst_schedule_without_load
         bm_timing, bm_at, bm_in, bm_tot, bm_ready, bm_sav = _optimize_move_timing(
             rem_units=rem_units,
             stay_hours=current_remaining_hours,
@@ -1243,6 +1577,8 @@ def compute_move_alternative_indoor(
             dst_open_air=False,
             src_open_air=src_open_air,
             now_dt=now_dt,
+            load_factor=load_factor,
+            dst_slowdown=slowdown,
         )
     elif faster:
         bm_timing = "now"
@@ -1286,7 +1622,7 @@ def compute_move_alternative_outdoor(
     dst_current: OutdoorConditions,
     forecast: list[HourlyForecastPoint],
     progress_pct: float,
-    load_type: str,
+    load_factor: float,
     current_remaining_hours: float,
     rain_prob_threshold: float,
     now_dt: datetime,
@@ -1295,7 +1631,7 @@ def compute_move_alternative_outdoor(
     src_indoor_rate: float | None = None,
 ) -> MoveAlternative:
     """Estimate remaining time and best move hour if a load moves to an outdoor zone."""
-    rem_units = remaining_effective_units(progress_pct) * load_factor_for(load_type)
+    rem_units = remaining_effective_units(progress_pct) * load_factor
     sim = simulate_outdoor_drying(
         remaining_units_normal=rem_units,
         current=dst_current,
@@ -1303,6 +1639,7 @@ def compute_move_alternative_outdoor(
         zone=dst_spec,
         rain_prob_threshold=rain_prob_threshold,
         now_dt=now_dt,
+        load_factor=load_factor,
     )
     alt_hours = round(sim.hours, 1)
     rain_soon = not dst_current.is_raining and sim.rain_expected
@@ -1328,6 +1665,7 @@ def compute_move_alternative_outdoor(
             dst_open_air=dst_spec.zone_type == ZONE_TYPE_OUTDOOR,
             src_open_air=eff_src_open_air,
             now_dt=now_dt,
+            load_factor=load_factor,
         )
     elif faster and not alt_rain_risk:
         bm_timing = "now"
