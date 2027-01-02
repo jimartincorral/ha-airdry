@@ -82,6 +82,7 @@ async def test_load_that_was_damp_when_expected_dry(
         "calibration_factor": 1.0,
         "estimated_dry_after_hours": pytest.approx(dry_after, abs=0.01),
         "found_damp_hours": pytest.approx(damp_after, abs=0.01),
+        "seemed_dry_after_hours": None,
         "elapsed_hours": pytest.approx(elapsed, abs=0.01),
         "final_progress_pct": 100.0,
         "feedback": "just_right",

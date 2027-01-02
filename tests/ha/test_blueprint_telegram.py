@@ -170,10 +170,15 @@ async def test_manage_loads_in_three_zones(
     await telegram.tap(zones[2])
     assert telegram.buttons == ["Light", "Normal", "Heavy", "⬅️ Back"]
     await telegram.tap("Heavy")
+    # How big it is matters in indoor zones
+    assert telegram.buttons == ["Small (2 kg)", "Medium (4 kg)", "Large (6 kg)", "⬅️ Back"]
+    await telegram.tap("⬅️ Back")
+    await telegram.tap("Heavy")
+    await telegram.tap("Large (6 kg)")
     (load,) = entry.runtime_data.data.sessions
-    assert (load.zone_name, load.load_type) == (zones[2], "heavy")
+    assert (load.zone_name, load.load_type, load.load_size) == (zones[2], "heavy", "large")
     assert telegram.answers[-1] == (f"Load started in {zones[2]}", False)
-    assert f"#1 {zones[2]} (heavy)" in telegram.text
+    assert f"#1 {zones[2]} (heavy, large)" in telegram.text
     assert _tracker(hass).startswith(f"{OTHER_CHAT}:1:live:")
 
     # With several other zones, moving asks which one
@@ -395,3 +400,51 @@ async def test_zones_without_data(
     await telegram.tap("Terrace")
     await telegram.tap("Normal")
     assert "Waiting for sensor or weather data" in telegram.text
+
+
+async def test_load_size_question_turned_off(
+    hass: HomeAssistant, telegram: Telegram, tmp_path: Path
+) -> None:
+    entry = await setup_hub(hass, zone("Laundry", "indoor", **set_room(hass)))
+    await _setup(hass, tmp_path, ask_load_size=False)
+    await telegram.write("/tender")
+    await telegram.tap("Laundry")
+    await telegram.tap("Normal")
+    (load,) = entry.runtime_data.data.sessions
+    assert load.load_size == "medium"
+    assert "#1 Laundry (normal)" in telegram.text
+
+
+async def test_new_alerts(hass: HomeAssistant, telegram: Telegram, tmp_path: Path) -> None:
+    entry = await setup_hub(hass, zone("Laundry", "indoor", **set_room(hass)))
+    await _setup(hass, tmp_path, enable_hang_alert=True, enable_seems_dry_alert=True)
+    session = (await entry.runtime_data.async_start_drying("Laundry"))["session"]
+    await telegram.write("/tender")
+    tracked = _tracker(hass)
+
+    hass.bus.async_fire(
+        "airdry_good_time_to_hang",
+        {
+            "zone_name": "Laundry",
+            "drying_hours": 5.5,
+            "estimated_ready": (dt_util.utcnow() + timedelta(hours=5.5)).isoformat(),
+        },
+    )
+    await settle(hass)
+    # 3:02 at the test home
+    assert telegram.text == "🧺 Good time to hang laundry in Laundry: dry in ~5.5h (08:32)."
+    # Alerts are messages of their own, and leave the status message alone
+    assert telegram.last_id == 2
+    assert _tracker(hass) == tracked
+    await telegram.tap("➕ Add load")
+    assert "pick zone" in telegram.text
+
+    hass.bus.async_fire(
+        "airdry_seems_dry", {"session_id": session["session_id"], "zone_name": "Laundry"}
+    )
+    await settle(hass)
+    assert telegram.last_id == 3
+    assert telegram.text == "👕 Laundry seems dry in Laundry: it no longer makes the room humid."
+    await telegram.tap("✅ Mark dry")
+    await telegram.tap("✅ Just right")
+    assert entry.runtime_data.data.sessions == []

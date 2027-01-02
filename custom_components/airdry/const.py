@@ -215,9 +215,11 @@ ACTION_MANUAL_BOOST_ON = "manual_boost_on"
 # Bus events
 EVENT_SESSION_STARTED = "airdry_session_started"
 EVENT_ESTIMATED_DRY = "airdry_estimated_dry"
+EVENT_SEEMS_DRY = "airdry_seems_dry"
 EVENT_RAIN_ALERT = "airdry_rain_alert"
 EVENT_ADVICE_CHANGED = "airdry_advice_changed"
 EVENT_SESSION_FINISHED = "airdry_session_finished"
+EVENT_GOOD_TIME_TO_HANG = "airdry_good_time_to_hang"
 
 # Services / Actions
 SERVICE_START_DRYING = "start_drying"
@@ -326,8 +328,15 @@ MIN_FEEDBACK_HOURS = 0.5  # Feedback on shorter loads says nothing about estimat
 MAX_HISTORY_LOADS = 100  # Finished loads that each hub remembers
 ACCURACY_LOADS = 10  # Latest loads that a zone's accuracy is about
 
+# When the humidity of a room tells that the laundry in it is dry
+MIN_LAUNDRY_HUMIDITY_GM3 = 1.0  # What laundry has to add to the room's air to tell
+DRY_ROOM_SHARE = 0.3  # Of the most it added, left once it's dry
+DRY_ROOM_WINDOW_HOURS = 3.0  # How long the humidity has to stay that low
+ROOM_FOLLOWS_OUTDOORS_HOURS = 3.0  # Time for most of a change outdoors to get into a room
+
 # When to hang the next load
 HANG_FROM_HOUR = 7  # Later starts are only suggested between these hours
 HANG_UNTIL_HOUR = 22
 WAIT_COST = 0.2  # Hours of drying that an hour of waiting has to save
 MIN_WAIT_GAIN_HOURS = 1.0  # What waiting has to save on top of that
+GOOD_TIME_REARM_MINUTES = 60  # Of waiting being better before a good time is announced again

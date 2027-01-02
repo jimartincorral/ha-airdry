@@ -22,6 +22,7 @@ Zero external Python dependencies. Configured entirely from the Home Assistant U
 - **Decoupled channels:** ships with optional **Mobile App** and **Telegram** automation blueprints.
 - **When to hang the next load:** suggests the best time and zone within the next 48 hours, from the forecast and the loads that are still drying.
 - **Load history:** remembers the estimated and actual drying times of the last 100 loads, and shows how accurate each zone's estimates are.
+- **Notices dry laundry (experimental):** tells from the humidity of a room that the laundry in it is dry, without relying on the estimate.
 - **Spin speed and load size:** counts how much water the washing machine left in the laundry, and how much of it ends up in the room.
 - **When to move a load:** estimates how long each load would take in every other zone, and the best time to move it.
 - **Repair notices:** tells you when an entity it uses is missing, or when your weather provider has no hourly forecast.
@@ -104,7 +105,7 @@ AirDry only suggests waiting if it saves at least an hour of drying, plus 12 min
 
 ### Each zone
 
-<img src="https://raw.githubusercontent.com/jimartincorral/ha-airdry/main/docs/images/zone.png" alt="Device page of an indoor zone with its controls and sensors" width="420">
+<img src="https://raw.githubusercontent.com/jimartincorral/ha-airdry/main/docs/images/zone.png" alt="Device page of an indoor zone with its controls and sensors" width="376">
 
 If a zone has several loads, these entities show the slowest one, and their attributes list all of them.
 
@@ -119,16 +120,35 @@ If a zone has several loads, these entities show the slowest one, and their attr
 | **Drying active** (binary sensor) | On while a load is drying. |
 | **Rain risk** (binary sensor) | Outdoor zones only. |
 | **Mold risk** (binary sensor) | Indoor zones only. |
+| **Laundry seems dry** (binary sensor) | Indoor zones only, [experimental](#laundry-that-seems-dry). On once the laundry no longer makes the room humid. Unknown if the humidity doesn't tell. |
 | **Load type** (select) | Type of the next load: `light`, `normal`, `heavy`, or `delicate`. Loads already drying keep theirs; use `airdry.update_load` to correct one. |
 | **Load size** (select) | Size of the next load by its dry weight: `small` (2 kg), `medium` (4 kg), or `large` (6 kg). It only matters indoors, where a big load makes the room more humid. |
 | **Start drying** (button) | Starts a load of the selected type. |
-| **Mark dry** (button) | Closes the active load. With several, the one with the most progress. |
+| **Mark dry** (button) | Closes the active load because it's dry, and AirDry learns from how long that took. With several, the one with the most progress. |
+| **Still damp** (button) | Press it if a load is still damp when it should be dry. The load stays open with a corrected estimate, and AirDry learns that the zone dries slower. With several, it's for the one with the most progress. |
 | **Manual AC / fan boost** (switch) | Only if the zone has an AC or fan that isn't in Home Assistant. Turn it on while you use it. |
 | **Estimate accuracy** (sensor) | How close the first estimates for the last 10 loads were to the time those loads took, in %. The attributes tell how many were too short or too long, and by how much on average. |
 | **Vapor pressure deficit** (sensor) | In kPa. Disabled by default. |
 | **Absolute humidity** (sensor) | In g/m³. Disabled by default. |
 
-Nobody sees the moment a load gets dry, so **Estimate accuracy** only counts loads you gave feedback on, and is unknown until then. An estimate is right if the load was dry when you checked it after that time. It's too short if the load was still damp by then, and too long if it was dry before. Loads that you moved don't count.
+To take down a load that isn't dry yet, for example to put it in a dryer, use `airdry.finish_drying` without `feedback` instead of **Mark dry**. Otherwise AirDry learns that the zone dries faster than it does.
+
+Nobody sees the moment a load gets dry, so **Estimate accuracy** only counts loads you gave feedback on, also with **Mark dry**, and is unknown until then. An estimate is right if the load was dry when you checked it after that time. It's too short if the load was still damp by then, and too long if it was dry before. Loads that you moved don't count.
+
+### Laundry that seems dry
+
+Wet laundry makes its room more humid. **Laundry seems dry** turns on once that has almost stopped for 3 hours, taking changes in the weather into account. It doesn't depend on AirDry's estimate, so it also works when that is wrong.
+
+This is experimental. In simulated rooms, it noticed about 60% of the loads, usually 4 to 5 hours after they were dry, and about 1 in 25 of them while they were still a bit damp. It's only a hint: it doesn't close loads or change estimates. To see how well it works in your home, compare `seemed_dry_after_hours` in `airdry.get_history` with when you found the load damp or dry.
+
+It can't tell, and stays unknown:
+
+- until laundry has added 1 g/m³ of water to the air for 3 hours, about 6% of humidity at 20 °C. Small loads, and big or airy rooms, may never get there.
+- while a window is open, a dehumidifier or manual boost is on, or an AC is cooling or drying, and for 3 hours after that.
+- without the temperature and humidity outdoors.
+- after you say that a load that seemed dry is still damp.
+
+Start the load when you hang it. If you do it later, the room is already humid, and the laundry can seem dry too early.
 
 ### Dashboard
 
@@ -168,9 +188,15 @@ cards:
     entity: button.terrace_start_drying
     name: Start drying
     hide_state: true
+    grid_options:
+      columns: full
   - type: tile
     entity: button.terrace_mark_dry
     name: Mark dry
+    hide_state: true
+  - type: tile
+    entity: button.terrace_still_damp
+    name: Still damp
     hide_state: true
 ```
 
@@ -195,7 +221,7 @@ data:
 - `airdry.finish_drying` — close a load (`session_id` or `zone`, optional censoring-safe `feedback`: `none` / `just_right` / `already_dry` / `still_damp`) and return elapsed time, final progress, and calibration result.
 - `airdry.keep_drying` — say that a load is still damp when it should be dry (`session_id` or `zone`). It stays open with a corrected estimate, and AirDry learns that the zone dries slower. Returns the zone, the load, and the calibration result.
 - `airdry.update_load` — correct a load's `load_type`, `load_size`, `spin_speed`, or `label` (`session_id`, or `zone` if it has only one load). Its progress is recalculated.
-- `airdry.get_history` — return the last 100 finished loads, newest first, and the accuracy of each zone (optional `zone`, `SupportsResponse.ONLY`). Each load has its `estimated_hours` and `elapsed_hours`, when it should have been dry (`estimated_dry_after_hours`), when you last found it damp (`found_damp_hours`), your `feedback`, and the `estimate_error_hours`, which are negative if the estimate was too short.
+- `airdry.get_history` — return the last 100 finished loads, newest first, and the accuracy of each zone (optional `zone`, `SupportsResponse.ONLY`). Each load has its `estimated_hours` and `elapsed_hours`, when it should have been dry (`estimated_dry_after_hours`), when you last found it damp (`found_damp_hours`), when it first [seemed dry](#laundry-that-seems-dry) (`seemed_dry_after_hours`), your `feedback`, and the `estimate_error_hours`, which are negative if the estimate was too short.
 - `airdry.evaluate` — refresh forecasts/sensors and return detailed JSON metrics, active `sessions`, the best time to hang the next load (`best_start`), and advice for one or all zones (`SupportsResponse.ONLY`). With several hubs, it covers all of them unless you set `entry_id`; each zone and session has its hub's `entry_id`.
 - `airdry.apply_recommended_action` — run a suggested climate action (`zone`, optional `action_type`).
 - `airdry.reset_calibration` — reset a zone's learned auto-calibration factor back to `1.0`.
@@ -206,35 +232,35 @@ data:
 |---|---|---|
 | `airdry_session_started` | A load starts | `load_type`, `load_size`, `spin_speed`, `estimated_hours`, `primary_advice` |
 | `airdry_estimated_dry` | A load reaches 100%. Can repeat if rain or `airdry.keep_drying` set it back. | |
+| `airdry_seems_dry` | A load [seems dry](#laundry-that-seems-dry) by the humidity of its room | `load_type` |
 | `airdry_rain_alert` | It's raining on a load, or will within 2 hours. Can repeat after an hour without that risk. | `raining_now`, `rain_expected_at`, `rain_probability` |
 | `airdry_advice_changed` | The primary advice for a load changes | `previous_advice`, `primary_advice` |
 | `airdry_session_finished` | A load is closed or replaced | `load_type`, `load_size`, `spin_speed`, `estimated_hours`, `elapsed_hours`, `final_progress_pct`, `calibration`, `replaced` |
+| `airdry_good_time_to_hang` | It's a good time to hang laundry, after waiting was better for at least an hour. Good times at night are announced at 7:00. | `drying_hours`, `estimated_ready` |
 
-All of them include `entry_id`, `session_id`, `label`, `zone_id`, and `zone_name`.
+All of them include `entry_id`, `zone_id`, and `zone_name`. Those about a load also include its `session_id` and `label`.
 
 ### Example: know when to do the laundry
 
+The blueprints can do this too.
+
 ```yaml
 triggers:
-  - trigger: state
-    entity_id: binary_sensor.airdry_good_time_to_hang
-    from: "off"
-    to: "on"
-conditions:
-  - condition: time
-    after: "08:00:00"
-    before: "21:00:00"
+  - trigger: event
+    event_type: airdry_good_time_to_hang
 actions:
   - action: notify.mobile_app_phone
     data:
       message: >
-        Good time to hang laundry in {{ state_attr('sensor.airdry_best_time_to_hang', 'zone_name') }}:
-        dry in {{ state_attr('sensor.airdry_best_time_to_hang', 'drying_hours') }} hours.
+        Good time to hang laundry in {{ trigger.event.data.zone_name }}:
+        dry in {{ trigger.event.data.drying_hours }} hours.
 ```
 
 ---
 
 ## Blueprints
+
+Both can also ask how big loads in indoor zones are, and tell you when it's a good time to hang laundry or when laundry [seems dry](#laundry-that-seems-dry). The question is on and these two alerts are off by default. You can change that in the automation.
 
 ### Mobile app
 
@@ -259,9 +285,9 @@ To get blueprint changes, update AirDry first, because new blueprints can need n
 - **An outdoor zone is unavailable:** neither your weather provider nor a sensor reports the temperature or humidity. Reconfigure the hub and add outdoor sensors.
 - **AirDry never warns about rain:** check **Settings > Repairs**. If your weather provider has no hourly forecast, choose another one or add a fallback.
 - **An entity is missing:** a sensor or device that AirDry uses was deleted, renamed, or disabled. Enable it again, or reconfigure the hub or zone that uses it.
-- **Estimates are too long or too short:** check the default spin speed in the hub's options, and the size of indoor rooms in the zone's settings. Then say how dry each load was when you check it, with a blueprint or the `feedback` of `airdry.finish_drying`, and use `airdry.keep_drying` if it's still damp. AirDry adapts to each zone. **Estimate accuracy** and `airdry.get_history` show how it goes. You can also set the zone's speed factor yourself, or start over with `airdry.reset_calibration`.
+- **Estimates are too long or too short:** check the default spin speed in the hub's options, and the size of indoor rooms in the zone's settings. Then say how dry each load is when you check it, with **Mark dry** and **Still damp** or a blueprint. AirDry adapts to each zone. **Estimate accuracy** and `airdry.get_history` show how it goes. You can also set the zone's speed factor yourself, or start over with `airdry.reset_calibration`.
 - **The phone doesn't ask where you hung the laundry:** the blueprint's **Finished state** has to match your washer sensor's state exactly. Check it in the state tool. Also check the name of the notify action.
-- **"Still damp" does nothing:** the blueprint is newer than AirDry. Update AirDry to 1.6.0 or later.
+- **A blueprint's buttons or alerts do nothing:** the blueprint is newer than AirDry. Update AirDry to 1.8.0 or later.
 - **The blueprint shows "Unknown device":** the automation still works with the zone's name. Pick the zone from the list to remove the warning.
 - **A sensor's history lacks its attributes:** the long lists of loads and zones aren't recorded, to keep your database small.
 

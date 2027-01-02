@@ -320,6 +320,9 @@
       },
       "mold_risk": {
         "name": "Mold risk"
+      },
+      "seems_dry": {
+        "name": "Laundry seems dry"
       }
     },
     "select": {
@@ -347,6 +350,9 @@
       },
       "mark_dry": {
         "name": "Mark dry"
+      },
+      "still_damp": {
+        "name": "Still damp"
       }
     },
     "switch": {

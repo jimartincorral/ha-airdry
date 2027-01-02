@@ -159,6 +159,16 @@ class IndoorConditions:
     room_size_m2: float = DEFAULT_ROOM_SIZE_M2
     background_ah_gm3: float | None = None  # Without laundry; None if rh_pct is that
 
+    @property
+    def water_removed(self) -> bool:
+        """Return whether a window or a device may be taking water out of the room."""
+        return (
+            self.window_open
+            or self.dehumidifier_active
+            or self.manual_boost_active
+            or self.ac_mode not in ("off", "heat", "fan_only")
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ZoneSpec:
@@ -205,6 +215,7 @@ class SessionState:
     first_estimate: dict[str, float] | None = None
     dry_at: datetime | None = None  # When it should have been dry
     damp_at: datetime | None = None  # When it was last found damp
+    seems_dry_at: datetime | None = None  # When the room's humidity first told it's dry
     moved: bool = False
     rain_clear_since: datetime | None = None  # Not stored; a restart restarts the wait
 

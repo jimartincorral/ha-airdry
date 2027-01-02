@@ -73,13 +73,18 @@ from .const import (
     DOMAIN,
     EVENT_ADVICE_CHANGED,
     EVENT_ESTIMATED_DRY,
+    EVENT_GOOD_TIME_TO_HANG,
     EVENT_RAIN_ALERT,
+    EVENT_SEEMS_DRY,
     EVENT_SESSION_FINISHED,
     EVENT_SESSION_STARTED,
     FEEDBACK_NONE,
     FEEDBACK_STILL_DAMP,
     FORECAST_CACHE_TTL_MINUTES,
     FORECAST_MAX_AGE_HOURS,
+    GOOD_TIME_REARM_MINUTES,
+    HANG_FROM_HOUR,
+    HANG_UNTIL_HOUR,
     LOAD_NORMAL,
     LOAD_SIZE_MEDIUM,
     LOAD_SIZES,
@@ -115,6 +120,7 @@ from .devices import (
     heating_mode,
     supports_mode,
 )
+from .dryness import HumidityWatch
 from .errors import action_error, input_error
 from .issues import async_check_entities, async_check_weather
 from .physics import (
@@ -296,6 +302,7 @@ class ZoneRuntimeData:
     estimate_normal_boost_hours: float | None = None
     manual_boost: bool = False
     has_manual_boost: bool = False
+    humidity_watch: HumidityWatch | None = None  # While it has loads
 
 
 @dataclass(slots=True)
@@ -475,6 +482,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         # Per zone with readings: drying rate, and whether loads are getting wet
         self._zone_rates: dict[str, tuple[float, bool]] = {}
         self._good_to_hang_since: datetime | None = None
+        self._better_later_since: datetime | None = None
+        # Whether to announce the next good time. Not known before the first update
+        self._announce_good_time: bool | None = None
 
     def _option(self, key: str, default: Any) -> Any:
         if key in self.entry.options:
@@ -980,8 +990,6 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         }
 
         await self._async_save_update(update)
-        for event_name, payload in update.events:
-            self.hass.bus.async_fire(event_name, payload)
         if update.waiting:
             self._schedule_startup_retry()
 
@@ -1002,6 +1010,10 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             self._good_to_hang_since = None
         elif self._good_to_hang_since is None:
             self._good_to_hang_since = update.now
+        if not update.waiting and best_zone is not None:
+            self._announce_hanging(update, best_start)
+        for event_name, payload in update.events:
+            self.hass.bus.async_fire(event_name, payload)
         return AirDryData(
             zones=zones,
             best_zone_id=best_zone.spec.zone_id if best_zone else None,
@@ -1015,6 +1027,37 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             ),
             good_to_hang_since=self._good_to_hang_since,
         )
+
+    def _announce_hanging(self, update: _Update, best_start: StartOption | None) -> None:
+        """Announce a good time to hang laundry, if waiting was better until now.
+
+        Good times at night are announced in the morning, unless they are over by then.
+        """
+        if best_start is None or best_start.wait_hours:
+            if self._better_later_since is None:
+                self._better_later_since = update.now
+            if self._announce_good_time is None or (
+                update.now - self._better_later_since >= timedelta(minutes=GOOD_TIME_REARM_MINUTES)
+            ):
+                self._announce_good_time = True
+            return
+        self._better_later_since = None
+        if not self._announce_good_time:
+            self._announce_good_time = False
+        elif HANG_FROM_HOUR <= dt_util.as_local(update.now).hour < HANG_UNTIL_HOUR:
+            self._announce_good_time = False
+            update.events.append(
+                (
+                    EVENT_GOOD_TIME_TO_HANG,
+                    {
+                        "entry_id": self.entry.entry_id,
+                        "zone_id": best_start.zone_id,
+                        "zone_name": best_start.zone_name,
+                        "drying_hours": round(best_start.drying_hours, 1),
+                        "estimated_ready": best_start.estimated_ready.isoformat(),
+                    },
+                )
+            )
 
     def _find_start_options(
         self, update: _Update, outdoor: dict[str, _OutdoorZone], indoor: dict[str, _IndoorZone]
@@ -1224,6 +1267,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     update, sessions, psychrometrics.absolute_humidity_gm3
                 ),
             )
+        self._watch_humidity(update, spec, sessions, conditions, psychrometrics, available)
         hanging = [session.load for session in sessions]
         new_load = self._new_normal_load()
         new_units = TOTAL_EFFECTIVE_UNITS * new_load.factor
@@ -1303,8 +1347,48 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                 ),
                 manual_boost=conditions.manual_boost_active,
                 has_manual_boost=bool(sub.data.get(CONF_HAS_MANUAL_BOOST)),
+                humidity_watch=self.store.humidity_watches.get(spec.zone_id),
             ),
         )
+
+    def _watch_humidity(
+        self,
+        update: _Update,
+        spec: ZoneSpec,
+        sessions: list[SessionState],
+        conditions: IndoorConditions,
+        psychrometrics: Psychrometrics,
+        available: bool,
+    ) -> None:
+        """Notice from the humidity of a room that the laundry in it is dry."""
+        watches = self.store.humidity_watches
+        if not sessions:
+            watches.pop(spec.zone_id, None)
+            return
+        session_ids = {session.session_id for session in sessions}
+        if watch := watches.get(spec.zone_id):
+            watch.set_loads(session_ids)
+        if not available:
+            return
+        if watch is None:
+            watch = watches[spec.zone_id] = HumidityWatch(
+                session_ids, conditions.background_ah_gm3, update.now
+            )
+        watch.update(
+            update.now,
+            psychrometrics.absolute_humidity_gm3,
+            conditions.outdoor_ah_gm3 if update.outdoor_available else None,
+            disturbed=conditions.water_removed,
+        )
+        if not watch.seems_dry:
+            return
+        for session in sessions:
+            if session.seems_dry_at is None:
+                session.seems_dry_at = update.now
+                update.sessions_changed = True
+                self._announce(
+                    update, EVENT_SEEMS_DRY, spec, session, load_type=session.load_type
+                )
 
     @staticmethod
     def _background_humidity(
@@ -1948,6 +2032,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         # What was learned about the load in the other zone doesn't say much about this one
         session.uncounted_units = session.damp_units = 0.0
         session.room_ah_gm3 = None
+        session.seems_dry_at = None
         session.moved = True
         session.first_estimate = None
         session.last_tick_at = now
@@ -2082,6 +2167,9 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
         calibration = self._calibrate(resolved_id, session, FEEDBACK_STILL_DAMP, now)
         set_back_damp_load(session, self._zone_spec(sub).calibration_factor / old_factor)
         session.damp_at = now
+        watch = self.store.humidity_watches.get(resolved_id)
+        if watch is not None and watch.dry:
+            watch.found_damp = True
         await self.store.async_save()
         self._save_now_marker()
         await self.async_refresh()
@@ -2126,6 +2214,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
                     **(session.first_estimate or {}),
                     "estimated_dry_after_hours": _hours_until(session, session.dry_at),
                     "found_damp_hours": _hours_until(session, session.damp_at),
+                    "seemed_dry_after_hours": _hours_until(session, session.seems_dry_at),
                     "elapsed_hours": _elapsed_hours(session, now),
                     "final_progress_pct": round(session.progress_pct, 1),
                     "feedback": feedback,
@@ -2279,6 +2368,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             "exceeds_48h": zone.exceeds_48h,
             "manual_boost": zone.manual_boost,
             "has_manual_boost": zone.has_manual_boost,
+            "seems_dry": zone.humidity_watch.seems_dry if zone.humidity_watch else None,
             "manual_calibration_factor": zone.manual_calibration_factor,
             "auto_calibration_factor": zone.auto_calibration_factor,
             "auto_calibration_samples": zone.auto_calibration_samples,
@@ -2314,6 +2404,7 @@ class AirDryCoordinator(DataUpdateCoordinator[AirDryData]):
             "loads": [
                 {
                     "entry_id": self.entry.entry_id,
+                    "seemed_dry_after_hours": None,  # Unknown before AirDry 1.8
                     **load,
                     "estimate_error_hours": round(error, 1) if error is not None else None,
                 }

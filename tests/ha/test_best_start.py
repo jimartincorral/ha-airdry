@@ -10,6 +10,7 @@ import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant, State
 from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
 
 from custom_components.airdry.const import DOMAIN
 
@@ -75,6 +76,93 @@ async def test_wait_for_the_morning(
     ready = dt_util.parse_datetime(_best_time(hass).attributes["estimated_ready"])
     drying_hours = (ready - dt_util.utcnow()) / timedelta(hours=1)
     assert _best_time(hass).attributes["drying_hours"] == pytest.approx(drying_hours, abs=0.06)
+
+
+async def _refresh_until(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, entry: MockConfigEntry, until: datetime
+) -> None:
+    while dt_util.utcnow() < until:
+        freezer.tick(timedelta(minutes=10))
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+
+
+async def test_good_time_is_announced_once(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory
+) -> None:
+    events = async_capture_events(hass, "airdry_good_time_to_hang")
+    entry = await setup_hub(hass, zone("Terrace", "outdoor"))
+    await _refresh_until(hass, freezer, entry, EVENING + timedelta(minutes=30))
+    # It also works if Home Assistant restarts while waiting is better
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    while _is_good_time(hass) == "off":
+        assert events == []
+        await _refresh_until(hass, freezer, entry, dt_util.utcnow() + timedelta(minutes=10))
+    best = _best_time(hass).attributes
+    (event,) = events
+    assert event.data == {
+        "entry_id": entry.entry_id,
+        "zone_id": zone_id(entry, "Terrace"),
+        "zone_name": "Terrace",
+        "drying_hours": best["drying_hours"],
+        "estimated_ready": best["estimated_ready"],
+    }
+    await _refresh_until(hass, freezer, entry, dt_util.utcnow() + timedelta(hours=1))
+    assert len(events) == 1
+
+    # A restart during the good time doesn't repeat it
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await _refresh_until(hass, freezer, entry, dt_util.utcnow() + timedelta(hours=1))
+    assert _is_good_time(hass) == "on"
+    assert len(events) == 1
+
+
+@pytest.mark.parametrize(
+    ("minutes", "times"),
+    [(30, 0), (90, 1)],
+)
+async def test_good_time_after_a_while(
+    hass: HomeAssistant,
+    weather: FakeWeather,
+    freezer: FrozenDateTimeFactory,
+    minutes: int,
+    times: int,
+) -> None:
+    """Waiting has to be better for an hour before a good time is news again."""
+    freezer.move_to(EVENING.replace(hour=11))
+    entry = await setup_hub(hass, zone("Terrace", "outdoor"))
+    events = async_capture_events(hass, "airdry_good_time_to_hang")
+    assert _is_good_time(hass) == "on"
+    weather.set_state("rainy")
+    await _refresh_until(hass, freezer, entry, dt_util.utcnow() + timedelta(minutes=minutes))
+    assert _is_good_time(hass) == "off"
+    weather.set_state("sunny")
+    await _refresh_until(hass, freezer, entry, dt_util.utcnow() + timedelta(minutes=20))
+    assert _is_good_time(hass) == "on"
+    assert len(events) == times
+
+
+async def test_good_time_at_night(
+    hass: HomeAssistant, weather: FakeWeather, freezer: FrozenDateTimeFactory
+) -> None:
+    """It's announced in the morning."""
+    events = async_capture_events(hass, "airdry_good_time_to_hang")
+    night = EVENING.replace(hour=23)
+    freezer.move_to(night)
+    weather.sky = "cloudy"
+    weather.rain_hours = set(range(48))
+    weather.set_state("rainy")
+    entry = await setup_hub(hass, zone("Terrace", "outdoor"))
+    assert _is_good_time(hass) == "off"
+    weather.rain_hours = set()
+    weather.set_state("cloudy")
+    await hass.services.async_call(DOMAIN, "evaluate", {}, blocking=True, return_response=True)
+    assert _is_good_time(hass) == "on"
+    await _refresh_until(hass, freezer, entry, night + timedelta(hours=7, minutes=30))
+    assert events == []
+    await _refresh_until(hass, freezer, entry, night + timedelta(hours=8))
+    assert len(events) == 1
 
 
 async def test_rain(hass: HomeAssistant, weather: FakeWeather) -> None:
