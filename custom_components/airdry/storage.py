@@ -20,6 +20,7 @@ from .const import (
     MIN_AUTO_CALIBRATION_FACTOR,
     STORAGE_VERSION,
 )
+from .dryness import HumidityWatch
 from .physics import TOTAL_EFFECTIVE_UNITS, SessionState, clamp, remaining_effective_units
 
 
@@ -62,6 +63,7 @@ def _parse_session(payload: dict[str, Any]) -> SessionState | None:
         first_estimate=payload.get("first_estimate", {}),
         dry_at=_parse_time(payload.get("dry_at")),
         damp_at=_parse_time(payload.get("damp_at")),
+        seems_dry_at=_parse_time(payload.get("seems_dry_at")),
         moved=bool(payload.get("moved", False)),
         last_tick_at=_parse_time(payload.get("last_tick_at")),
         dry_event_sent=bool(payload.get("dry_event_sent", False)),
@@ -84,6 +86,7 @@ class AirDryStore:
         self.load_sizes: dict[str, str] = {}
         self.manual_boosts: dict[str, bool] = {}
         self.auto_calibration: dict[str, dict[str, Any]] = {}
+        self.humidity_watches: dict[str, HumidityWatch] = {}
 
     async def async_load(self) -> None:
         """Load persisted data from disk (supports both v1.0 dict and v1.1 list schemas)."""
@@ -139,6 +142,10 @@ class AirDryStore:
                 "last_updated": str(last_updated) if last_updated else None,
             }
         self.auto_calibration = auto_cal
+        self.humidity_watches = {
+            zone_id: HumidityWatch.from_dict(watch)
+            for zone_id, watch in raw.get("humidity_watches", {}).items()
+        }
 
     async def async_save(self) -> None:
         """Save current state to disk."""
@@ -166,6 +173,9 @@ class AirDryStore:
                         "first_estimate": session.first_estimate,
                         "dry_at": session.dry_at.isoformat() if session.dry_at else None,
                         "damp_at": session.damp_at.isoformat() if session.damp_at else None,
+                        "seems_dry_at": (
+                            session.seems_dry_at.isoformat() if session.seems_dry_at else None
+                        ),
                         "moved": session.moved,
                         "last_tick_at": (
                             session.last_tick_at.isoformat() if session.last_tick_at else None
@@ -183,6 +193,9 @@ class AirDryStore:
             "load_sizes": self.load_sizes,
             "manual_boosts": self.manual_boosts,
             "auto_calibration": self.auto_calibration,
+            "humidity_watches": {
+                zone_id: watch.as_dict() for zone_id, watch in self.humidity_watches.items()
+            },
         }
         await self._store.async_save(payload)
 
@@ -199,6 +212,7 @@ class AirDryStore:
             (self.load_sizes, valid_zone_ids),
             (self.manual_boosts, valid_zone_ids & boost_zone_ids),
             (self.auto_calibration, valid_zone_ids),
+            (self.humidity_watches, valid_zone_ids),
         ):
             stale = [zid for zid in store_dict if zid not in valid_ids]
             for zid in stale:

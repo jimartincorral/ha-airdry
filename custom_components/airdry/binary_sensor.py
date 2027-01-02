@@ -34,6 +34,7 @@ async def async_setup_entry(
             entities.append(AirDryRainRiskBinarySensor(coordinator, zone_id))
         if zone.spec.zone_type == ZONE_TYPE_INDOOR:
             entities.append(AirDryMoldRiskBinarySensor(coordinator, zone_id))
+            entities.append(AirDrySeemsDryBinarySensor(coordinator, zone_id))
         async_add_entities(entities, config_subentry_id=zone_id)
 
 
@@ -114,3 +115,35 @@ class AirDryMoldRiskBinarySensor(AirDryZoneEntity, BinarySensorEntity):
     def is_on(self) -> bool:
         zone = self.zone_data
         return bool(zone and zone.advice.mold_risk)
+
+
+class AirDrySeemsDryBinarySensor(AirDryZoneEntity, BinarySensorEntity):
+    """On once laundry no longer makes the room humid. Unknown if that can't be told."""
+
+    _attr_translation_key = "seems_dry"
+    _attr_icon = "mdi:tshirt-crew-outline"
+
+    def __init__(self, coordinator: AirDryCoordinator, zone_id: str) -> None:
+        super().__init__(coordinator, zone_id, "seems_dry")
+
+    @property
+    def available(self) -> bool:
+        zone = self.zone_data
+        return super().available and zone is not None and zone.available and zone.session_active
+
+    @property
+    def is_on(self) -> bool | None:
+        zone = self.zone_data
+        return zone.humidity_watch.seems_dry if zone and zone.humidity_watch else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        zone = self.zone_data
+        watch = zone.humidity_watch if zone else None
+        if watch is None:
+            return {}
+        added = watch.added_gm3
+        return {
+            "added_humidity_gm3": round(added, 1) if added is not None else None,
+            "highest_added_humidity_gm3": round(watch.peak_gm3, 1),
+        }

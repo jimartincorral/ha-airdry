@@ -2,12 +2,13 @@ blueprint:
   name: AirDry - Telegram Interactive Drying Flow
   description: >
     Manage one or multiple concurrent AirDry loads directly from Telegram using a command
-    (default /tender) and inline buttons to pick zone and load type, add extra loads even
+    (default /tender) and inline buttons to pick zone, load type, and size, add extra loads even
     inside the same zone, move loads individually, apply recommended climate actions, and
     close loads with censoring-safe dryness feedback. All AirDry zones are offered
     automatically. Optionally asks where the laundry was hung when the washing machine
-    finishes, and keeps the active status message silently updated while laundry is drying.
-    One automation serves every chat your bot allows. Needs AirDry 1.6.0 or later.
+    finishes, tells you about good times to hang the next load, and keeps the active status
+    message silently updated while laundry is drying. One automation serves every chat your
+    bot allows. Needs AirDry 1.8.0 or later.
   domain: automation
   author: "@jimartincorral"
   source_url: https://github.com/jimartincorral/ha-airdry/blob/main/blueprints/automation/airdry/telegram_drying_flow.yaml
@@ -33,6 +34,14 @@ blueprint:
           default: "/tender"
           selector:
             text:
+        ask_load_size:
+          name: Ask how big loads in indoor zones are
+          description: >-
+            A big load makes the room more humid, so it dries slower. Without this question,
+            loads have the size that is selected in their zone.
+          default: true
+          selector:
+            boolean:
     washer:
       name: Washing machine (optional)
       icon: mdi:washing-machine
@@ -101,6 +110,20 @@ blueprint:
           default: false
           selector:
             boolean:
+        enable_hang_alert:
+          name: Send alert when it's a good time to hang laundry
+          description: Once waiting would no longer make it dry much faster. Never at night.
+          default: false
+          selector:
+            boolean:
+        enable_seems_dry_alert:
+          name: Send alert when laundry seems dry (experimental)
+          description: >-
+            Once laundry in an indoor zone no longer makes the room humid, which doesn't depend
+            on the estimate. Not every room can tell.
+          default: false
+          selector:
+            boolean:
 
 mode: queued
 max: 10
@@ -115,6 +138,9 @@ variables:
   washer_done_state: !input washer_finished_state
   send_dry_alert: !input enable_dry_alert
   send_rain_alert: !input enable_rain_alert
+  send_hang_alert: !input enable_hang_alert
+  send_seems_dry_alert: !input enable_seems_dry_alert
+  ask_size: !input ask_load_size
   # The tracker holds "<chat>:<message>:<live or menu>:<timestamp>"
   tracker_valid: >-
     {% set ent = tracker_entity | default('', true) | string %}
@@ -142,6 +168,12 @@ triggers:
   - trigger: event
     event_type: airdry_rain_alert
     id: rain_alert
+  - trigger: event
+    event_type: airdry_good_time_to_hang
+    id: good_time
+  - trigger: event
+    event_type: airdry_seems_dry
+    id: seems_dry
   - trigger: template
     id: live_tick
     value_template: >-
@@ -170,6 +202,8 @@ conditions:
       - "{{ trigger.id == 'washer_state' and trigger.to_state is not none and trigger.to_state.state == washer_done_state and trigger.from_state is not none and trigger.from_state.state not in [washer_done_state, 'unavailable', 'unknown'] }}"
       - "{{ trigger.id == 'estimated_dry' and (send_dry_alert or has_tracked_message) }}"
       - "{{ trigger.id == 'rain_alert' and send_rain_alert }}"
+      - "{{ trigger.id == 'good_time' and send_hang_alert }}"
+      - "{{ trigger.id == 'seems_dry' and send_seems_dry_alert }}"
       - "{{ trigger.id == 'live_tick' and has_tracked_message }}"
 
 actions:
@@ -187,6 +221,36 @@ actions:
             - - - "✅ Mark dry"
                 - "/airdry_ask_{{ trigger.event.data.session_id }}"
       - stop: Rain alert sent
+  - if: "{{ trigger.id == 'seems_dry' }}"
+    then:
+      - action: telegram_bot.send_message
+        data:
+          chat_id: "{{ default_chat_id | int }}"
+          parse_mode: plain_text
+          message: >-
+            👕 Laundry seems dry in {{ trigger.event.data.zone_name }}: it no longer makes the
+            room humid.
+          inline_keyboard:
+            - - - "✅ Mark dry"
+                - "/airdry_ask_{{ trigger.event.data.session_id }}"
+              - - "🔄 Refresh"
+                - "/airdry_ref"
+      - stop: Alert about laundry that seems dry sent
+  - if: "{{ trigger.id == 'good_time' }}"
+    then:
+      - action: telegram_bot.send_message
+        data:
+          chat_id: "{{ default_chat_id | int }}"
+          parse_mode: plain_text
+          message: >-
+            {% set data = trigger.event.data %}
+            🧺 Good time to hang laundry in {{ data.zone_name }}: dry in ~{{ data.drying_hours }}h
+            {%- set ready = as_local(as_datetime(data.estimated_ready)) %}
+            {{- ' (' ~ ready.strftime('%H:%M') ~ (' tomorrow' if ready.date() == (now() + timedelta(days=1)).date() else '') ~ ')' if ready < now() + timedelta(hours=24) else '' }}.
+          inline_keyboard:
+            - - - "➕ Add load"
+                - "/airdry_add"
+      - stop: Alert about a good time sent
   - if: "{{ trigger.id == 'estimated_dry' and send_dry_alert }}"
     then:
       - action: telegram_bot.send_message
@@ -219,13 +283,12 @@ actions:
         {% elif is_live_update %}{{ tracker_parts[1] }}{% endif %}
       result: null
   - choose:
-      - conditions: "{{ command == 'start' and args | length == 2 }}"
+      - conditions: "{{ command == 'start' and args | length in [2, 3] }}"
         sequence:
           - action: airdry.start_drying
             continue_on_error: true
-            data:
-              zone: "{{ args[0] }}"
-              load_type: "{{ args[1] }}"
+            data: >-
+              {{ dict(zone=args[0], load_type=args[1], **({'load_size': args[2]} if args | length == 3 else {})) }}
             response_variable: result
       - conditions: "{{ command == 'mv' and args | length == 2 }}"
         sequence:
@@ -272,6 +335,7 @@ actions:
         {% if command == 'fb' and not kept_open %}closed
         {% elif command == 'add' %}add
         {% elif command == 'pick' and zone %}load_type
+        {% elif command == 'size' and zone and args | length == 2 %}load_size
         {% elif command == 'ask' and load %}feedback
         {% elif command == 'move' and load %}move
         {% elif trigger.id == 'washer_state' %}washer
@@ -317,14 +381,15 @@ actions:
               {% endif %}
             {% endfor %}
             {% set move_block = ('\n' ~ (move_ns.lines | join('\n'))) if move_ns.lines else '' %}
-            {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · ' ~ rem_txt ~ '\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' ')) ~ move_block] %}
+            {% set ns.lines = ns.lines + ['\n#' ~ loop.index ~ ' ' ~ s.zone_name ~ ' (' ~ s.load_type ~ (', ' ~ s.load_size if s.load_size != 'medium' else '') ~ lbl ~ ')\nProgress: ' ~ s.progress_pct ~ '% · ' ~ rem_txt ~ '\n' ~ zd.get('temperature_c', '?') ~ ' °C · ' ~ zd.get('humidity_pct', '?') ~ '% · WBD ' ~ zd.get('wet_bulb_depression_c', '?') ~ ' °C · ' ~ (zd.get('primary_advice', '') | replace('_', ' ')) ~ move_block] %}
           {% endfor %}
           {% set ns.lines = ns.lines + ['\nUpdated: ' ~ now().strftime('%H:%M:%S')] %}
           {{ (ns.lines | join('\n'))[:4000] }}
         {% elif view == 'washer' %}🧺 Laundry finished! Where did you hang it?{{ '\n\n' ~ zone_lines }}
         {% elif view == 'where' %}👕 No active loads. Where did you hang the laundry?{{ '\n\n' ~ zone_lines }}
-        {% elif view == 'add' %}➕ Add another load — pick zone:{{ '\n\n' ~ zone_lines }}
+        {% elif view == 'add' %}➕ Add {{ 'another' if loads else 'a' }} load — pick zone:{{ '\n\n' ~ zone_lines }}
         {% elif view == 'load_type' %}Zone: {{ zone.name ~ '\n' }}Select load type:
+        {% elif view == 'load_size' %}Zone: {{ zone.name ~ '\n' }}How much laundry is it?
         {% elif view == 'move' %}
           {% set ns = namespace(lines=['↪️ Move the load in ' ~ load.zone_name ~ ' (' ~ load.load_type ~ ((' · ' ~ load.label) if load.label else '') ~ ') to:', '']) %}
           {% for alt in load.move_alternatives %}
@@ -349,8 +414,11 @@ actions:
           {% endfor %}
           {% if view in ['add', 'move'] %}{% set ns.rows = ns.rows + [[['⬅️ Back', '/airdry_ref']]] %}{% endif %}
         {% elif view == 'load_type' %}
-          {% set start = '/airdry_start_' ~ zone.zone_id %}
-          {% set ns.rows = [[['Light', start ~ '_light'], ['Normal', start ~ '_normal'], ['Heavy', start ~ '_heavy']], [['⬅️ Back', '/airdry_ref']]] %}
+          {% set next = ('/airdry_size_' if ask_size and zone.zone_type == 'indoor' else '/airdry_start_') ~ zone.zone_id %}
+          {% set ns.rows = [[['Light', next ~ '_light'], ['Normal', next ~ '_normal'], ['Heavy', next ~ '_heavy']], [['⬅️ Back', '/airdry_ref']]] %}
+        {% elif view == 'load_size' %}
+          {% set start = '/airdry_start_' ~ zone.zone_id ~ '_' ~ args[1] %}
+          {% set ns.rows = [[['Small (2 kg)', start ~ '_small'], ['Medium (4 kg)', start ~ '_medium'], ['Large (6 kg)', start ~ '_large']], [['⬅️ Back', '/airdry_pick_' ~ zone.zone_id]]] %}
         {% elif view == 'feedback' %}
           {% set sid = load.session_id %}
           {% set ns.rows = [[['✅ Just right', '/airdry_fb_jr_' ~ sid], ['⏰ Already dry', '/airdry_fb_ad_' ~ sid]], [['💧 Still damp', '/airdry_fb_sd_' ~ sid], ['⬅️ Back', '/airdry_ref']]] %}
@@ -385,7 +453,7 @@ actions:
             {% elif kept_open %}Kept open{{ (', ~' ~ result.session.time_remaining_hours ~ 'h left') if result.session.time_remaining_hours is not none else '' }}
             {% elif view == 'closed' %}{{ 'Finished' if result is mapping else 'Already closed' }}
             {% elif view == 'add' %}Add another load
-            {% elif view == 'load_type' %}Zone: {{ zone.name }}
+            {% elif view in ['load_type', 'load_size'] %}Zone: {{ zone.name }}
             {% elif view == 'feedback' %}How dry was it?
             {% elif view == 'move' %}Where to?
             {% elif command == 'ref' %}Updated

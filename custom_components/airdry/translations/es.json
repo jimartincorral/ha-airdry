@@ -320,6 +320,9 @@
       },
       "mold_risk": {
         "name": "Riesgo de moho"
+      },
+      "seems_dry": {
+        "name": "La ropa parece seca"
       }
     },
     "select": {
@@ -347,6 +350,9 @@
       },
       "mark_dry": {
         "name": "Marcar seca"
+      },
+      "still_damp": {
+        "name": "Aún húmeda"
       }
     },
     "switch": {
